@@ -31,24 +31,10 @@ fn hidden_commands_work_in_the_repl_without_ansi_animation() {
     assert!(!err.contains("Undefined"), "{}", err);
     assert!(out.contains("1729 = 1^3 + 12^3 = 9^3 + 10^3"), "{}", out);
     assert!(out.contains("exp(i*pi) + 1 = 0"), "{}", out);
-    assert!(
-        out.lines()
-            .any(|line| line.trim_matches(|c| c == ' ' || c == '│') == "03:17"),
-        "{}",
-        out
-    );
-    assert!(
-        out.lines()
-            .any(|line| line.trim_matches(|c| c == ' ' || c == '│') == "VAGABND"),
-        "{}",
-        out
-    );
-    assert_eq!(out.matches("VAGABND").count(), 1, "{}", out);
+    assert!(out.contains("03:17"), "{}", out);
+    assert!(out.contains("56 41 47 41 42 4E 44  │  VAGABND"), "{}", out);
+    assert!(out.contains("CH.09 / CAPTURE BUFFER"), "{}", out);
+    assert!(out.contains("CHANNEL CLOSED"), "{}", out);
     assert_eq!(out.matches('┼').count(), 7, "{}", out);
-    assert!(
-        !out.contains("CHANNEL CLOSED") && !out.contains("56 41"),
-        "{}",
-        out
-    );
     assert!(!out.contains("\x1b[38;5;"), "{}", out);
 }

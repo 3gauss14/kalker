@@ -1,11 +1,12 @@
 const WIDTH: usize = 52;
 const WAVE: usize = 46;
-const STEPS: usize = 120;
+const STEPS: usize = 160;
+const DURATION_MS: u64 = 5_000;
 const CALLSIGN: &str = "VAGABND";
 pub(super) const READOUT_DIVIDER: &str = "  │  ";
-const PEAKS: [usize; 7] = [28, 35, 42, 49, 56, 63, 70];
-const CARRIER_LOSS: usize = 88;
-const FINAL_STILL: usize = 92;
+const PEAKS: [usize; 7] = [32, 41, 50, 59, 68, 77, 86];
+const CARRIER_LOSS: usize = 112;
+const FINAL_STILL: usize = 124;
 
 pub(super) struct Frame {
     pub text: String,
@@ -71,7 +72,7 @@ fn callsign(count: usize) -> String {
         .collect()
 }
 
-fn hex_bytes(visible: usize, pending: &str) -> String {
+fn hex_bytes(visible: usize) -> String {
     CALLSIGN
         .bytes()
         .enumerate()
@@ -79,7 +80,7 @@ fn hex_bytes(visible: usize, pending: &str) -> String {
             if i < visible {
                 format!("{byte:02X}")
             } else {
-                pending.to_owned()
+                "··".to_owned()
             }
         })
         .collect::<Vec<_>>()
@@ -90,16 +91,14 @@ fn panel(frame: usize) -> String {
     let [a, b, c] = scan(frame);
     let count = decoded(frame);
     let clock = if count == 0 { "--:--" } else { "03:17" };
-    let labels = frame < FINAL_STILL;
+    let still = frame >= FINAL_STILL;
     let title = match frame {
-        _ if !labels => "",
+        _ if still => "CH.09 / CAPTURE BUFFER",
         _ if frame >= CARRIER_LOSS => "CH.09 / CLOSED",
         _ if count == 0 => "CH.09 / LOCKED",
         _ => "CH.09 / INTERCEPT",
     };
-    let status = if !labels {
-        ""
-    } else if frame >= CARRIER_LOSS {
+    let status = if frame >= CARRIER_LOSS {
         "CHANNEL CLOSED"
     } else if count == CALLSIGN.len() {
         "PAYLOAD CAPTURED"
@@ -108,25 +107,24 @@ fn panel(frame: usize) -> String {
     } else {
         "WAITING FOR PULSE"
     };
-    let (visible, pending) = if frame < CARRIER_LOSS {
-        (count, "··")
-    } else {
-        (count.saturating_sub((frame - CARRIER_LOSS + 1) * 2), "  ")
-    };
-    let divider = if labels { READOUT_DIVIDER } else { "     " };
     let readout = format!(
         "   {}{}{}",
-        hex_bytes(visible, pending),
-        divider,
+        hex_bytes(count),
+        READOUT_DIVIDER,
         callsign(count)
     );
+    let caption = if still {
+        format!("   {:<25}{}", "7 BYTES CAPTURED", "DECODED")
+    } else {
+        String::new()
+    };
     let lines = [
         format!("{:<37}{}", title, clock),
         String::new(),
         format!("   {}", a),
         format!("   {}", b),
         format!("   {}", c),
-        String::new(),
+        caption,
         readout,
         format!("   {}", status),
     ];
@@ -142,7 +140,12 @@ pub(super) fn frames() -> Vec<Frame> {
     (0..=STEPS)
         .map(|frame| Frame {
             text: panel(frame),
-            millis: if frame < STEPS { 30 } else { 0 },
+            millis: if frame < STEPS {
+                (frame + 1) as u64 * DURATION_MS / STEPS as u64
+                    - frame as u64 * DURATION_MS / STEPS as u64
+            } else {
+                0
+            },
             quiet: frame >= FINAL_STILL,
         })
         .collect()
@@ -166,7 +169,7 @@ mod tests {
             assert!(pulse_strength(peak - 1) < 1.0 && pulse_strength(peak + 1) < 1.0);
             assert!(frames[peak].text.contains(&format!(
                 "{}{}{}",
-                hex_bytes(i + 1, "··"),
+                hex_bytes(i + 1),
                 READOUT_DIVIDER,
                 callsign(i + 1)
             )));
@@ -179,32 +182,22 @@ mod tests {
     #[test]
     fn completed_callsign_gets_a_pause_before_the_carrier_drops() {
         let frames = frames();
-        assert_eq!(frames.iter().map(|f| f.millis).sum::<u64>(), 3_600);
+        assert_eq!(frames.iter().map(|f| f.millis).sum::<u64>(), 5_000);
         let pause = &frames[PEAKS[6]..CARRIER_LOSS];
-        assert_eq!(pause.iter().map(|f| f.millis).sum::<u64>(), 540);
+        assert_eq!(pause.iter().map(|f| f.millis).sum::<u64>(), 813);
         assert!(pause.iter().all(|f| f.text.contains("PAYLOAD CAPTURED")));
         assert!(pause.iter().all(|f| !f.text.contains('┼')));
     }
 
     #[test]
-    fn bytes_fade_right_to_left_without_removing_decoded_letters() {
+    fn captured_bytes_remain_visible_after_the_channel_closes() {
         let frames = frames();
-        let byte_count = |frame: usize| {
-            let frame = &frames[frame].text;
-            let row = frame
-                .lines()
-                .find(|line| line.contains(READOUT_DIVIDER))
-                .unwrap();
-            let (left, right) = row.split_once(READOUT_DIVIDER).unwrap();
-            assert!(right.starts_with(CALLSIGN));
-            left.split_whitespace()
-                .filter(|word| word.len() == 2 && word.bytes().all(|b| b.is_ascii_hexdigit()))
-                .count()
-        };
-        assert_eq!(byte_count(CARRIER_LOSS - 1), 7);
-        for (frame, remaining) in (CARRIER_LOSS..FINAL_STILL).zip([5, 3, 1, 0]) {
-            assert_eq!(byte_count(frame), remaining);
+        let full = format!("56 41 47 41 42 4E 44{READOUT_DIVIDER}{CALLSIGN}");
+        for frame in &frames[CARRIER_LOSS..=STEPS] {
+            assert!(frame.text.contains(&full));
         }
+        let hold: u64 = frames[FINAL_STILL..].iter().map(|f| f.millis).sum();
+        assert_eq!(hold, 1_125);
     }
 
     #[test]
@@ -217,9 +210,9 @@ mod tests {
         assert!(final_frame.starts_with('╭'));
         assert!(final_frame.lines().last().unwrap().starts_with('╰'));
         assert_eq!(final_frame.matches('┼').count(), 7);
-        assert!(!final_frame.contains("CH.09"));
-        assert!(!final_frame.contains("56 41") && !final_frame.contains(READOUT_DIVIDER));
-        assert!(!final_frame.contains("CHANNEL CLOSED"));
+        assert!(final_frame.contains("CH.09 / CAPTURE BUFFER"));
+        assert!(final_frame.contains("7 BYTES CAPTURED"));
+        assert!(final_frame.contains("CHANNEL CLOSED"));
         for word in ["03:17", "VAGABND"] {
             let column = |panel: &str| {
                 let (row, line) = panel
