@@ -2,7 +2,7 @@ use std::{
     env,
     io::{self, Write},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod scholars;
@@ -33,9 +33,11 @@ fn draw(frames: Vec<(String, u64)>) -> io::Result<()> {
     // If the terminal dimensions are unknown, assume a typical 80×24 viewport.
     let cols = terminal_setting("COLUMNS").unwrap_or(80);
     let rows = terminal_setting("LINES").unwrap_or(24);
-    let fits = frames.iter().all(|(frame, _)| {
-        frame.lines().count() + 1 < rows && frame.lines().all(|line| line.chars().count() < cols)
-    });
+    let height = frames.first().map_or(0, |(frame, _)| frame.lines().count());
+    let fits = height + 1 < rows
+        && frames.iter().all(|(frame, _)| {
+            frame.lines().count() == height && frame.lines().all(|line| line.chars().count() < cols)
+        });
     let interactive =
         atty::is(atty::Stream::Stdout) && env::var("TERM").as_deref() != Ok("dumb") && fits;
     #[cfg(windows)]
@@ -48,17 +50,74 @@ fn draw(frames: Vec<(String, u64)>) -> io::Result<()> {
         return Ok(());
     }
 
-    let mut previous_height = 0;
-    for (frame, millis) in frames {
-        if previous_height != 0 {
-            write!(out, "\x1b[{previous_height}A\r")?;
+    let mut previous = Vec::new();
+    let mut deadline = Instant::now();
+    for (frame, millis) in &frames {
+        let current: Vec<_> = frame.lines().map(str::trim_end).collect();
+        let data = frame_patch(&previous, &current)?;
+        if !data.is_empty() {
+            out.write_all(&data)?;
+            out.flush()?;
         }
-        previous_height = frame.lines().count();
-        for line in frame.lines() {
-            writeln!(out, "\x1b[2K{}", line.trim_end())?;
-        }
-        out.flush()?;
-        thread::sleep(Duration::from_millis(millis));
+        previous = current;
+        deadline += Duration::from_millis(*millis);
+        thread::sleep(deadline.saturating_duration_since(Instant::now()));
     }
     Ok(())
+}
+
+// The cursor begins and ends just below the frame. Updating only changed
+// rows and clearing after writing text avoids blanking the whole picture.
+fn frame_patch(previous: &[&str], current: &[&str]) -> io::Result<Vec<u8>> {
+    let mut patch = Vec::new();
+    if previous.is_empty() {
+        for line in current {
+            write!(patch, "\r{}\x1b[K\r\n", line)?;
+        }
+        return Ok(patch);
+    }
+
+    debug_assert_eq!(previous.len(), current.len());
+    let mut at = current.len();
+    for (i, (&old, &new)) in previous.iter().zip(current).enumerate() {
+        if old == new {
+            continue;
+        }
+        if i < at {
+            write!(patch, "\x1b[{}A", at - i)?;
+        } else if i > at {
+            write!(patch, "\x1b[{}B", i - at)?;
+        }
+        write!(patch, "\r{}\x1b[K", new)?;
+        at = i;
+    }
+    if at < current.len() {
+        write!(patch, "\x1b[{}B\r", current.len() - at)?;
+    }
+    Ok(patch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::frame_patch;
+
+    #[test]
+    fn initial_frame_allocates_rows_and_untouched_frames_do_not_repaint() {
+        let frame = ["header", "ink"];
+        assert_eq!(
+            frame_patch(&[], &frame).unwrap(),
+            b"\rheader\x1b[K\r\n\rink\x1b[K\r\n"
+        );
+        assert!(frame_patch(&frame, &frame).unwrap().is_empty());
+    }
+
+    #[test]
+    fn repaint_skips_unchanged_rows_clears_old_tails_and_restores_cursor() {
+        let from = ["header", "long trace", "unchanged", "old footer"];
+        let to = ["header", "ink", "unchanged", ""];
+        assert_eq!(
+            frame_patch(&from, &to).unwrap(),
+            b"\x1b[3A\rink\x1b[K\x1b[2B\r\x1b[K\x1b[1B\r"
+        );
+    }
 }

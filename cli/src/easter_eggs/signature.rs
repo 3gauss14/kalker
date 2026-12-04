@@ -7,7 +7,8 @@ const HEIGHT: usize = 16;
 const INK_COLS: usize = 48;
 const ROTOR_COLS: usize = 11;
 const ROTORS: usize = 3;
-const STEPS: usize = 60;
+const STEPS: usize = 120;
+const FRAME_MS: u64 = 30;
 
 #[derive(Clone, Copy, Default)]
 struct Point {
@@ -420,7 +421,7 @@ pub(super) fn frames() -> Vec<(String, u64)> {
             } else {
                 " ".into()
             });
-            (lines.join("\n"), if moving { 60 } else { 0 })
+            (lines.join("\n"), if moving { FRAME_MS } else { 0 })
         })
         .collect()
 }

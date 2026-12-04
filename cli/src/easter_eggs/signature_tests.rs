@@ -44,8 +44,9 @@ fn canvas_dot_order_matches_braille() {
 fn frames_leave_time_to_follow_the_fourier_pen() {
     let frames = frames();
     let elapsed = frames.iter().map(|(_, duration)| *duration).sum::<u64>();
-    assert!((3_000..=4_000).contains(&elapsed), "{} ms", elapsed);
-    assert!(frames.len() >= 40);
+    assert_eq!(elapsed, 3_600);
+    assert_eq!(frames.len(), 121);
+    assert!(frames[..120].iter().all(|(_, duration)| *duration == 30));
     let first = &frames.first().unwrap().0;
     let last = &frames.last().unwrap().0;
     assert!(first.contains("Fixed pen"));
