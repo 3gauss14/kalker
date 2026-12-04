@@ -21,7 +21,7 @@ fn hidden_commands_work_in_the_repl_without_ansi_animation() {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"ramanujan\neuler\nvagabnd\n")
+        .write_all(b"ramanujan\neuler\nvagabnd\nvagabnd train\nvagabnd archive\n")
         .unwrap();
     let result = child.wait_with_output().unwrap();
     let _ = std::fs::remove_dir_all(&app_dirs);
@@ -31,19 +31,10 @@ fn hidden_commands_work_in_the_repl_without_ansi_animation() {
     assert!(!err.contains("Undefined"), "{}", err);
     assert!(out.contains("1729 = 1^3 + 12^3 = 9^3 + 10^3"), "{}", out);
     assert!(out.contains("exp(i*pi) + 1 = 0"), "{}", out);
-    assert!(
-        out.contains("vagabnd") && out.contains("Fourier"),
-        "{}",
-        out
-    );
-    assert!(
-        out.chars()
-            .filter(|c| ('\u{2801}'..='\u{28ff}').contains(c))
-            .count()
-            > 100,
-        "{}",
-        out
-    );
-    assert!(!out.contains("\x1b[2K"), "{}", out);
-    assert!(!out.contains("Fixed pen"), "{}", out);
+    assert!(out.contains("CARRIER LOST"), "{}", out);
+    assert!(out.contains("SERVICE ENDS HERE"), "{}", out);
+    assert!(out.contains("ALIAS: VAGABND"), "{}", out);
+    assert_eq!(out.matches("VAGABND").count(), 3, "{}", out);
+    assert!(!out.contains("Fourier"), "{}", out);
+    assert!(!out.contains("\x1b[38;5;"), "{}", out);
 }
