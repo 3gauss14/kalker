@@ -2,10 +2,15 @@ const WIDTH: usize = 52;
 const WAVE: usize = 46;
 const STEPS: usize = 120;
 const CALLSIGN: &str = "VAGABND";
-const PEAKS: [usize; 7] = [28, 36, 44, 52, 60, 68, 76];
-const CARRIER_LOSS: usize = 83;
-const TRACE_FADE: usize = 88;
-const FINAL_STILL: usize = 90;
+const PEAKS: [usize; 7] = [28, 35, 42, 49, 56, 63, 70];
+const CARRIER_LOSS: usize = 88;
+const FINAL_STILL: usize = 92;
+
+pub(super) struct Frame {
+    pub text: String,
+    pub millis: u64,
+    pub quiet: bool,
+}
 
 fn pulse_strength(frame: usize) -> f64 {
     let distance = PEAKS.iter().map(|peak| peak.abs_diff(frame)).min().unwrap();
@@ -17,11 +22,12 @@ fn decoded(frame: usize) -> usize {
 }
 
 fn scan(frame: usize) -> [String; 3] {
-    if frame >= TRACE_FADE {
-        return [String::new(), String::new(), String::new()];
-    }
     if frame >= CARRIER_LOSS {
-        return [String::new(), "┄".repeat(WAVE), String::new()];
+        let mut line = ['┄'; WAVE];
+        for i in 0..decoded(frame) {
+            line[(i + 1) * WAVE / (PEAKS.len() + 1)] = '┼';
+        }
+        return [String::new(), line.iter().collect(), String::new()];
     }
 
     const DOTS: [[u8; 2]; 4] = [[1, 8], [2, 16], [4, 32], [64, 128]];
@@ -68,10 +74,10 @@ fn panel(frame: usize) -> String {
     let [a, b, c] = scan(frame);
     let count = decoded(frame);
     let clock = if count == 0 { "--:--" } else { "03:17" };
-    let chrome = frame < FINAL_STILL;
-    let title = if chrome { "PASSIVE RECEIVER" } else { "" };
-    let label = if chrome { "CALLSIGN" } else { "" };
-    let status = if !chrome {
+    let labels = frame < FINAL_STILL;
+    let title = if labels { "PASSIVE RECEIVER" } else { "" };
+    let label = if labels { "CALLSIGN" } else { "" };
+    let status = if !labels {
         ""
     } else if frame >= CARRIER_LOSS {
         "CARRIER LOST"
@@ -92,26 +98,21 @@ fn panel(frame: usize) -> String {
         format!("   {:<11}{}", label, callsign(count)),
         format!("   {}", status),
     ];
-    let rule = if chrome { "─" } else { " " }.repeat(WIDTH + 2);
-    let (ul, ur, ll, lr, edge) = if chrome {
-        ('╭', '╮', '╰', '╯', '│')
-    } else {
-        (' ', ' ', ' ', ' ', ' ')
-    };
+    let rule = "─".repeat(WIDTH + 2);
     let mut panel = Vec::with_capacity(lines.len() + 2);
-    panel.push(format!("{ul}{rule}{ur}"));
-    panel.extend(
-        lines
-            .iter()
-            .map(|line| format!("{edge} {:<WIDTH$} {edge}", line)),
-    );
-    panel.push(format!("{ll}{rule}{lr}"));
+    panel.push(format!("╭{rule}╮"));
+    panel.extend(lines.iter().map(|line| format!("│ {:<WIDTH$} │", line)));
+    panel.push(format!("╰{rule}╯"));
     panel.join("\n")
 }
 
-pub(super) fn frames() -> Vec<(String, u64)> {
+pub(super) fn frames() -> Vec<Frame> {
     (0..=STEPS)
-        .map(|frame| (panel(frame), if frame < STEPS { 30 } else { 0 }))
+        .map(|frame| Frame {
+            text: panel(frame),
+            millis: if frame < STEPS { 30 } else { 0 },
+            quiet: frame >= FINAL_STILL,
+        })
         .collect()
 }
 
@@ -122,36 +123,47 @@ mod tests {
     #[test]
     fn clock_locks_and_each_letter_appears_at_an_actual_pulse_peak() {
         let frames = frames();
-        assert!(frames[0].0.contains("SCANNING"));
-        assert!(frames[PEAKS[0] - 1].0.contains("--:--"));
-        assert!(frames[PEAKS[0]].0.contains("03:17"));
+        assert!(frames[0].text.contains("SCANNING"));
+        assert!(frames[PEAKS[0] - 1].text.contains("--:--"));
+        assert!(frames[PEAKS[0]].text.contains("03:17"));
         for (i, &peak) in PEAKS.iter().enumerate() {
             assert_eq!(decoded(peak - 1), i);
             assert_eq!(decoded(peak), i + 1);
             assert_eq!(pulse_strength(peak), 1.0);
             assert!(pulse_strength(peak - 1) < 1.0 && pulse_strength(peak + 1) < 1.0);
             assert!(frames[peak]
-                .0
+                .text
                 .contains(&format!("CALLSIGN   {}", callsign(i + 1))));
             assert_ne!(scan(peak)[0], scan(peak - 1)[0]);
         }
-        assert!(frames[PEAKS[6]].0.contains("SIGNAL LOCKED"));
-        assert!(frames[CARRIER_LOSS].0.contains("CARRIER LOST"));
+        assert!(frames[PEAKS[6]].text.contains("SIGNAL LOCKED"));
+        assert!(frames[CARRIER_LOSS].text.contains("CARRIER LOST"));
     }
 
     #[test]
-    fn final_still_keeps_only_the_time_and_callsign_without_moving_them() {
+    fn completed_callsign_gets_a_pause_before_the_carrier_drops() {
         let frames = frames();
-        assert_eq!(frames.iter().map(|(_, ms)| ms).sum::<u64>(), 3_600);
-        let final_frame = &frames[STEPS].0;
-        assert_eq!(frames[FINAL_STILL].0, *final_frame);
-        let content: Vec<_> = final_frame
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        assert_eq!(content, ["03:17", "VAGABND"]);
-        for word in content {
+        assert_eq!(frames.iter().map(|f| f.millis).sum::<u64>(), 3_600);
+        let pause = &frames[PEAKS[6]..CARRIER_LOSS];
+        assert_eq!(pause.iter().map(|f| f.millis).sum::<u64>(), 540);
+        assert!(pause.iter().all(|f| f.text.contains("SIGNAL LOCKED")));
+        assert!(pause.iter().all(|f| !f.text.contains('┼')));
+    }
+
+    #[test]
+    fn final_still_keeps_the_frame_and_exactly_seven_quiet_marks() {
+        let frames = frames();
+        let final_frame = &frames[STEPS].text;
+        assert_eq!(frames[FINAL_STILL].text, *final_frame);
+        assert!(!frames[FINAL_STILL - 1].quiet);
+        assert!(frames[FINAL_STILL].quiet);
+        assert!(final_frame.starts_with('╭'));
+        assert!(final_frame.lines().last().unwrap().starts_with('╰'));
+        assert_eq!(final_frame.matches('┼').count(), 7);
+        assert!(!final_frame.contains("PASSIVE RECEIVER"));
+        assert!(!final_frame.contains("CALLSIGN"));
+        assert!(!final_frame.contains("CARRIER LOST"));
+        for word in ["03:17", "VAGABND"] {
             let column = |panel: &str| {
                 let (row, line) = panel
                     .lines()
@@ -160,12 +172,15 @@ mod tests {
                     .unwrap();
                 (row, line.split_once(word).unwrap().0.chars().count())
             };
-            assert_eq!(column(final_frame), column(&frames[CARRIER_LOSS].0));
+            assert_eq!(column(final_frame), column(&frames[CARRIER_LOSS].text));
         }
-        for (frame, _) in frames {
-            assert_eq!(frame.lines().count(), 10);
-            assert!(frame.lines().all(|line| line.chars().count() == WIDTH + 4));
-            assert!(!frame.contains('\x1b'));
+        for frame in frames {
+            assert_eq!(frame.text.lines().count(), 10);
+            assert!(frame
+                .text
+                .lines()
+                .all(|line| line.chars().count() == WIDTH + 4));
+            assert!(!frame.text.contains('\x1b'));
         }
     }
 }

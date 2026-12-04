@@ -23,7 +23,7 @@ pub(super) fn run(input: &str) -> bool {
     true
 }
 
-fn draw(frames: Vec<(String, u64)>) -> io::Result<()> {
+fn draw(frames: Vec<signal::Frame>) -> io::Result<()> {
     let mut out = io::stdout().lock();
     let terminal_setting = |key| {
         env::var(key)
@@ -33,10 +33,11 @@ fn draw(frames: Vec<(String, u64)>) -> io::Result<()> {
     // If the terminal dimensions are unknown, assume a typical 80×24 viewport.
     let cols = terminal_setting("COLUMNS").unwrap_or(80);
     let rows = terminal_setting("LINES").unwrap_or(24);
-    let height = frames.first().map_or(0, |(frame, _)| frame.lines().count());
+    let height = frames.first().map_or(0, |frame| frame.text.lines().count());
     let fits = height + 1 < rows
-        && frames.iter().all(|(frame, _)| {
-            frame.lines().count() == height && frame.lines().all(|line| line.chars().count() < cols)
+        && frames.iter().all(|frame| {
+            frame.text.lines().count() == height
+                && frame.text.lines().all(|line| line.chars().count() < cols)
         });
     let interactive =
         atty::is(atty::Stream::Stdout) && env::var("TERM").as_deref() != Ok("dumb") && fits;
@@ -44,8 +45,8 @@ fn draw(frames: Vec<(String, u64)>) -> io::Result<()> {
     let interactive = interactive && ansi_term::enable_ansi_support().is_ok();
 
     if !interactive {
-        if let Some((frame, _)) = frames.last() {
-            writeln!(out, "{}", frame.trim_end_matches('\n'))?;
+        if let Some(frame) = frames.last() {
+            writeln!(out, "{}", frame.text.trim_end_matches('\n'))?;
         }
         return Ok(());
     }
@@ -53,15 +54,17 @@ fn draw(frames: Vec<(String, u64)>) -> io::Result<()> {
     let colors = env::var_os("NO_COLOR").is_none();
     let mut previous = Vec::new();
     let mut deadline = Instant::now();
-    for (frame, millis) in &frames {
-        let current: Vec<_> = frame.lines().map(str::trim_end).collect();
-        let data = frame_patch(&previous, &current, colors)?;
+    let mut previous_quiet = false;
+    for frame in &frames {
+        let current: Vec<_> = frame.text.lines().map(str::trim_end).collect();
+        let data = frame_patch(&previous, &current, colors, (previous_quiet, frame.quiet))?;
         if !data.is_empty() {
             out.write_all(&data)?;
             out.flush()?;
         }
         previous = current;
-        deadline += Duration::from_millis(*millis);
+        previous_quiet = frame.quiet;
+        deadline += Duration::from_millis(frame.millis);
         thread::sleep(deadline.saturating_duration_since(Instant::now()));
     }
     Ok(())
@@ -84,7 +87,20 @@ fn accent(line: &str, colors: bool) -> &'static str {
     }
 }
 
-fn write_row(out: &mut Vec<u8>, line: &str, accent: &str) -> io::Result<()> {
+fn write_row(out: &mut Vec<u8>, line: &str, colors: bool, quiet: bool) -> io::Result<()> {
+    if colors && quiet {
+        const DIM: &str = "\x1b[38;5;240m";
+        for (highlight, color) in [("03:17", "\x1b[38;5;214m"), ("VAGABND", "\x1b[96m")] {
+            if let Some((left, right)) = line.split_once(highlight) {
+                return write!(
+                    out,
+                    "\r{DIM}{left}{color}{highlight}{DIM}{right}\x1b[0m\x1b[K"
+                );
+            }
+        }
+        return write!(out, "\r{DIM}{line}\x1b[0m\x1b[K");
+    }
+    let accent = accent(line, colors);
     if accent.is_empty() {
         write!(out, "\r{}\x1b[K", line)
     } else {
@@ -94,11 +110,16 @@ fn write_row(out: &mut Vec<u8>, line: &str, accent: &str) -> io::Result<()> {
 
 // The cursor begins and ends just below the frame. Updating only changed
 // rows and clearing after writing text avoids blanking the whole picture.
-fn frame_patch(previous: &[&str], current: &[&str], colors: bool) -> io::Result<Vec<u8>> {
+fn frame_patch(
+    previous: &[&str],
+    current: &[&str],
+    colors: bool,
+    (was_quiet, quiet): (bool, bool),
+) -> io::Result<Vec<u8>> {
     let mut patch = Vec::new();
     if previous.is_empty() {
         for line in current {
-            write_row(&mut patch, line, accent(line, colors))?;
+            write_row(&mut patch, line, colors, quiet)?;
             patch.extend_from_slice(b"\r\n");
         }
         return Ok(patch);
@@ -107,7 +128,7 @@ fn frame_patch(previous: &[&str], current: &[&str], colors: bool) -> io::Result<
     debug_assert_eq!(previous.len(), current.len());
     let mut at = current.len();
     for (i, (&old, &new)) in previous.iter().zip(current).enumerate() {
-        if old == new {
+        if old == new && (!colors || was_quiet == quiet) {
             continue;
         }
         if i < at {
@@ -115,7 +136,7 @@ fn frame_patch(previous: &[&str], current: &[&str], colors: bool) -> io::Result<
         } else if i > at {
             write!(patch, "\x1b[{}B", i - at)?;
         }
-        write_row(&mut patch, new, accent(new, colors))?;
+        write_row(&mut patch, new, colors, quiet)?;
         at = i;
     }
     if at < current.len() {
@@ -132,10 +153,12 @@ mod tests {
     fn initial_frame_allocates_rows_and_untouched_frames_do_not_repaint() {
         let frame = ["header", "ink"];
         assert_eq!(
-            frame_patch(&[], &frame, false).unwrap(),
+            frame_patch(&[], &frame, false, (false, false)).unwrap(),
             b"\rheader\x1b[K\r\n\rink\x1b[K\r\n"
         );
-        assert!(frame_patch(&frame, &frame, false).unwrap().is_empty());
+        assert!(frame_patch(&frame, &frame, false, (false, false))
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -143,7 +166,7 @@ mod tests {
         let from = ["header", "long trace", "unchanged", "old footer"];
         let to = ["header", "ink", "unchanged", ""];
         assert_eq!(
-            frame_patch(&from, &to, false).unwrap(),
+            frame_patch(&from, &to, false, (false, false)).unwrap(),
             b"\x1b[3A\rink\x1b[K\x1b[2B\r\x1b[K\x1b[1B\r"
         );
     }
@@ -151,12 +174,12 @@ mod tests {
     #[test]
     fn scene_colors_reset_without_affecting_uncolored_frames() {
         let lines = ["CALLSIGN   VAGABND", "CARRIER LOST"];
-        let color = frame_patch(&[], &lines, true).unwrap();
+        let color = frame_patch(&[], &lines, true, (false, false)).unwrap();
         assert_eq!(
             color,
             b"\r\x1b[96mCALLSIGN   VAGABND\x1b[0m\x1b[K\r\n\r\x1b[38;5;214mCARRIER LOST\x1b[0m\x1b[K\r\n"
         );
-        let plain = frame_patch(&[], &lines, false).unwrap();
+        let plain = frame_patch(&[], &lines, false, (false, false)).unwrap();
         assert_eq!(
             plain,
             b"\rCALLSIGN   VAGABND\x1b[K\r\n\rCARRIER LOST\x1b[K\r\n"
@@ -170,5 +193,18 @@ mod tests {
         ] {
             assert!(!run(&format!("vagabnd {}", suffix)));
         }
+    }
+
+    #[test]
+    fn fading_repaints_fixed_glyphs_and_keeps_time_and_callsign_bright() {
+        let lines = ["╭────╮", "│    03:17 │", "│ VAGABND  │"];
+        let patch = frame_patch(&lines, &lines, true, (false, true)).unwrap();
+        let patch = String::from_utf8(patch).unwrap();
+        assert!(patch.contains("\x1b[38;5;240m╭────╮"));
+        assert!(patch.contains("\x1b[38;5;214m03:17\x1b[38;5;240m"));
+        assert!(patch.contains("\x1b[96mVAGABND\x1b[38;5;240m"));
+        assert!(frame_patch(&lines, &lines, false, (false, true))
+            .unwrap()
+            .is_empty());
     }
 }
