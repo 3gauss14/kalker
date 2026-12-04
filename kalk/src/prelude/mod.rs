@@ -5,6 +5,11 @@ use lazy_static::lazy_static;
 use std::collections::HashMap;
 use FuncType::*;
 
+pub(crate) mod everyday;
+mod everyday_integers;
+mod everyday_scalars;
+mod everyday_stats;
+mod everyday_vectors;
 mod integer_math;
 mod lambert_erf;
 mod matrix_methods;
@@ -216,6 +221,7 @@ pub fn is_prelude_func(identifier: &str) -> bool {
         || identifier == "integral"
         || identifier == "∫"
         || matches!(identifier, "gaussquad" | "contourint")
+        || everyday::lookup(identifier).is_some()
         || UNARY_FUNCS.contains_key(identifier)
         || BINARY_FUNCS.contains_key(identifier)
         || VECTOR_FUNCS.contains_key(identifier)

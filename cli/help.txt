@@ -100,6 +100,49 @@ Predefined functions
     integrate - eg. integrate(0, pi, sin(x) dx)
     sum Eg. sum(n=1, 4, 2n), example below
 
+Math toolkit (fork)
+
+    Special functions
+        zeta(s) - Riemann zeta function, e.g. zeta(2).
+        zetazero(n) - first 42 nontrivial zeros with positive imaginary part.
+        lambertw(z[, k]) - Lambert W, with optional integer branch k.
+        polylog(s, z) - polylogarithm; beta_dirichlet(s) - Dirichlet beta.
+        loggamma(z) - analytic logarithm of gamma.
+        erf(x), erfc(x), erfinv(x) - real error functions and inverse erf.
+
+    Number theory and scalar operations
+        partition(n) - exact number of integer partitions.
+        bernoulli(n) - exact Bernoulli number as (numerator, denominator).
+        pi_hex(n) - nth hexadecimal digit of pi after the point (starts at 1).
+        isprime(n), factor(n), divisors(n) - primality, prime factors, divisors.
+        powmod(a, b, m) - a^b modulo m, without forming a^b.
+        clamp(x, a, b) - restrict x to [a, b].
+        roundto(x, n) - round to n decimal places; negative n rounds to tens, etc.
+        lerp(a, b, t) - linear interpolation or extrapolation.
+        rat(x, maxden) - closest fraction as (numerator, denominator).
+
+    Matrices and vectors
+        rref(A), rref_steps(A) - row reduction and its intermediate matrices.
+        orthogonalize(A) - orthonormalize the columns of A.
+        rank(A), inv(A), eye(n) - rank, inverse, and identity matrix.
+        minor(A, i, j) - minor at row i and column j, both 1-based.
+        linsolve(A, b) - solve A*x = b, e.g. linsolve([1,1; 1,-1], (3,1)).
+        dot(u, v), cross(u, v) - dot product and 3D cross product.
+        norm(v), normalize(v) - length and unit vector.
+        angle(u, v) - angle in radians; proj(u, v) - projection of u onto v.
+        dist(u, v) - Euclidean distance.
+
+    Statistics on vectors
+        median(v), variance(v), stdev(v) - median and population statistics.
+        wmean(v, w) - weighted mean; quantile(v, p) - interpolated quantile.
+        corr(x, y) - Pearson correlation.
+
+    Numerical integration
+        gaussquad(f, a, b, n) - Gauss-Legendre quadrature, e.g.
+            gaussquad(x^4, 0, 1, 3).
+        contourint(f, path, a, b[, n]) - complex contour integral, e.g.
+            contourint(1/z, exp(i*t), 0, 2*pi).
+
 Sum function
     The sum function lets you sum an expression with an incrementing variable.
     It takes three arguments: start value, end value, and expression.

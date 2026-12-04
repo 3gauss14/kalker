@@ -11,6 +11,15 @@ fn failure(message: &str) -> KalkError {
     KalkError::EvaluationError(message.into())
 }
 
+fn real_entry(value: KalkValue) -> Result<KalkFloat, KalkError> {
+    match value {
+        KalkValue::Number(re, im, None) if im == 0.0 && re.is_finite() => Ok(re),
+        KalkValue::Number(_, _, Some(_)) => Err(KalkError::InvalidUnit),
+        KalkValue::Number(_, im, _) if im != 0.0 => Err(KalkError::ExpectedReal),
+        _ => Err(KalkError::Expected("a finite real number".into())),
+    }
+}
+
 fn real_matrix(x: KalkValue) -> Result<Matrix, KalkError> {
     let KalkValue::Matrix(rows) = x else {
         return Err(KalkError::Expected("a non-empty matrix".into()));
@@ -24,16 +33,17 @@ fn real_matrix(x: KalkValue) -> Result<Matrix, KalkError> {
             if row.len() != width {
                 return Err(KalkError::InconsistentColumnWidths);
             }
-            row.into_iter()
-                .map(|value| match value {
-                    KalkValue::Number(re, im, None) if im == 0.0 && re.is_finite() => Ok(re),
-                    KalkValue::Number(_, _, Some(_)) => Err(KalkError::InvalidUnit),
-                    KalkValue::Number(_, im, _) if im != 0.0 => Err(KalkError::ExpectedReal),
-                    _ => Err(KalkError::Expected("finite real matrix entries".into())),
-                })
-                .collect()
+            row.into_iter().map(real_entry).collect()
         })
         .collect()
+}
+
+// Kalker parses a single bracketed row as a Vector rather than a Matrix.
+fn real_matrix_or_row(x: KalkValue) -> Result<Matrix, KalkError> {
+    match x {
+        KalkValue::Vector(row) => real_matrix(KalkValue::Matrix(vec![row])),
+        matrix => real_matrix(matrix),
+    }
 }
 
 fn matrix_value(a: &Matrix) -> KalkValue {
@@ -77,11 +87,15 @@ fn snapshot(a: &Matrix, trace: &mut Option<Vec<KalkValue>>) -> Result<(), KalkEr
     Ok(())
 }
 
-fn reduce(mut a: Matrix, trace: &mut Option<Vec<KalkValue>>) -> Result<Matrix, KalkError> {
+fn reduce(
+    mut a: Matrix,
+    columns: usize,
+    trace: &mut Option<Vec<KalkValue>>,
+) -> Result<(Matrix, Vec<usize>), KalkError> {
     snapshot(&a, trace)?;
-    let (rows, cols) = (a.len(), a[0].len());
+    let rows = a.len();
     let tol = tolerance(&a);
-    let thresholds = (0..cols)
+    let thresholds = (0..columns)
         .map(|col| {
             let maximum = a
                 .iter()
@@ -92,6 +106,7 @@ fn reduce(mut a: Matrix, trace: &mut Option<Vec<KalkValue>>) -> Result<Matrix, K
         })
         .collect::<Vec<_>>();
     let mut pivot_row = 0;
+    let mut pivots = Vec::new();
     for (col, threshold) in thresholds.iter().enumerate() {
         if pivot_row == rows {
             break;
@@ -146,13 +161,14 @@ fn reduce(mut a: Matrix, trace: &mut Option<Vec<KalkValue>>) -> Result<Matrix, K
             a[row][col] = float!(0);
             snapshot(&a, trace)?;
         }
+        pivots.push(col);
         pivot_row += 1;
     }
     // Dropped pivots are numerical zeros. Preserve small but meaningful
     // coefficients in pivot rows rather than zeroing every small number.
     let mut cleaned = false;
     for row in &mut a[pivot_row..] {
-        for entry in row {
+        for entry in &mut row[..columns] {
             if *entry != 0.0 {
                 *entry = float!(0);
                 cleaned = true;
@@ -162,20 +178,224 @@ fn reduce(mut a: Matrix, trace: &mut Option<Vec<KalkValue>>) -> Result<Matrix, K
     if cleaned {
         snapshot(&a, trace)?;
     }
-    Ok(a)
+    Ok((a, pivots))
 }
 
 /// Reduced row echelon form of a finite, real, unitless matrix.
 pub fn rref(x: KalkValue) -> Result<KalkValue, KalkError> {
-    Ok(matrix_value(&reduce(real_matrix(x)?, &mut None)?))
+    let a = real_matrix(x)?;
+    let columns = a[0].len();
+    let (a, _) = reduce(a, columns, &mut None)?;
+    Ok(matrix_value(&a))
 }
 
 /// The original matrix, then one snapshot per row operation or numerical
 /// cleanup. The last snapshot is the result returned by rref.
 pub fn rref_steps(x: KalkValue) -> Result<KalkValue, KalkError> {
     let mut trace = Some(Vec::new());
-    reduce(real_matrix(x)?, &mut trace)?;
+    let a = real_matrix(x)?;
+    let columns = a[0].len();
+    reduce(a, columns, &mut trace)?;
     Ok(KalkValue::Vector(trace.unwrap_or_default()))
+}
+
+/// Numerical rank under the same pivot tolerance as rref.
+pub fn rank(x: KalkValue) -> Result<KalkValue, KalkError> {
+    let a = real_matrix_or_row(x)?;
+    let columns = a[0].len();
+    let (_, pivots) = reduce(a, columns, &mut None)?;
+    Ok(KalkValue::from(pivots.len() as f64))
+}
+
+fn checked_index(x: KalkValue, maximum: usize) -> Result<usize, KalkError> {
+    let value = real_entry(x)?;
+    if value < 1.0_f64 || value > maximum as f64 || value.clone().fract() != 0.0_f64 {
+        return Err(failure(&format!(
+            "expected an integer between 1 and {}",
+            maximum
+        )));
+    }
+    Ok(crate::primitive!(value) as usize)
+}
+
+fn identity_row(i: usize, n: usize) -> impl Iterator<Item = KalkFloat> {
+    (0..n).map(move |j| if i == j { float!(1) } else { float!(0) })
+}
+
+/// n × n identity matrix. Bound the allocation to 65,536 cells.
+pub fn eye(n: KalkValue) -> Result<KalkValue, KalkError> {
+    let n = checked_index(n, 256)?;
+    let a = (0..n).map(|i| identity_row(i, n).collect()).collect();
+    Ok(matrix_value(&a))
+}
+
+/// Inverse of a nonsingular real square matrix.
+pub fn inv(x: KalkValue) -> Result<KalkValue, KalkError> {
+    let mut a = real_matrix_or_row(x)?;
+    let n = a.len();
+    if a[0].len() != n {
+        return Err(failure("inverse requires a square matrix"));
+    }
+    for (i, row) in a.iter_mut().enumerate() {
+        row.extend(identity_row(i, n));
+    }
+    let (a, pivots) = reduce(a, n, &mut None)?;
+    if pivots.len() != n {
+        return Err(failure("matrix is singular at the current precision"));
+    }
+    let result = a
+        .into_iter()
+        .map(|row| row.into_iter().skip(n).collect())
+        .collect();
+    Ok(matrix_value(&result))
+}
+
+fn vector_value(x: Vec<KalkFloat>) -> KalkValue {
+    KalkValue::Vector(
+        x.into_iter()
+            .map(|value| KalkValue::Number(value, float!(0), None))
+            .collect(),
+    )
+}
+
+/// Solve Ax = b. Returns x for a unique solution, or (x0, N) with
+/// x = x0 + N t for arbitrary parameters t if the system is underdetermined.
+pub fn linsolve(x: KalkValue, b: KalkValue) -> Result<KalkValue, KalkError> {
+    let mut a = real_matrix_or_row(x)?;
+    let columns = a[0].len();
+    let rhs = match b {
+        KalkValue::Vector(values) => values
+            .into_iter()
+            .map(real_entry)
+            .collect::<Result<Vec<_>, _>>()?,
+        matrix @ KalkValue::Matrix(_) => {
+            let b = real_matrix(matrix)?;
+            if b[0].len() != 1 {
+                return Err(failure(
+                    "right-hand side must be a vector or one-column matrix",
+                ));
+            }
+            b.into_iter()
+                .map(|row| row.into_iter().next().expect("non-empty row"))
+                .collect()
+        }
+        _ => {
+            return Err(failure(
+                "right-hand side must be a vector or one-column matrix",
+            ))
+        }
+    };
+    if rhs.len() != a.len() {
+        return Err(failure(
+            "right-hand side length must equal the number of rows of A",
+        ));
+    }
+    let rhs_scale = rhs
+        .iter()
+        .max_by(|a, b| magnitude_cmp(a, b))
+        .expect("non-empty matrix")
+        .clone()
+        .abs();
+    for (row, value) in a.iter_mut().zip(rhs) {
+        row.push(value);
+    }
+    let rhs_threshold = rhs_scale * tolerance(&a);
+    let (a, pivots) = reduce(a, columns, &mut None)?;
+    if a[pivots.len()..]
+        .iter()
+        .any(|row| row[columns].clone().abs() > rhs_threshold)
+    {
+        return Err(failure("linear system is inconsistent (no solutions)"));
+    }
+
+    let mut particular = vec![float!(0); columns];
+    for (row, &column) in pivots.iter().enumerate() {
+        particular[column] = a[row][columns].clone();
+    }
+    let particular = vector_value(particular);
+    if pivots.len() == columns {
+        return Ok(particular);
+    }
+
+    let free = (0..columns)
+        .filter(|col| pivots.binary_search(col).is_err())
+        .collect::<Vec<_>>();
+    let mut basis = vec![vec![float!(0); free.len()]; columns];
+    for (j, &column) in free.iter().enumerate() {
+        basis[column][j] = float!(1);
+        for (row, &pivot) in pivots.iter().enumerate() {
+            basis[pivot][j] = -a[row][column].clone();
+        }
+    }
+    Ok(KalkValue::Vector(vec![particular, matrix_value(&basis)]))
+}
+
+/// Determinant of the submatrix obtained by deleting row i and column j.
+/// Indices are 1-based, and the empty determinant is 1.
+pub fn minor(x: KalkValue, i: KalkValue, j: KalkValue) -> Result<KalkValue, KalkError> {
+    let a = real_matrix_or_row(x)?;
+    let n = a.len();
+    if a[0].len() != n {
+        return Err(failure("a scalar minor requires a square matrix"));
+    }
+    let i = checked_index(i, n)? - 1;
+    let j = checked_index(j, n)? - 1;
+    let mut a: Matrix = a
+        .into_iter()
+        .enumerate()
+        .filter(|(row, _)| *row != i)
+        .map(|(_, row)| {
+            row.into_iter()
+                .enumerate()
+                .filter(|(col, _)| *col != j)
+                .map(|(_, x)| x)
+                .collect()
+        })
+        .collect();
+
+    // Pivoted elimination computes the determinant in cubic time, even
+    // when the deleted row and column leave a large matrix.
+    let mut determinant = float!(1);
+    let mut pivots = Vec::with_capacity(n - 1);
+    for col in 0..a.len() {
+        let best = (col..a.len())
+            .max_by(|&i, &j| magnitude_cmp(&a[i][col], &a[j][col]))
+            .expect("at least one row remains");
+        if a[best][col] == 0.0 {
+            return Ok(KalkValue::from(0.0));
+        }
+        if col != best {
+            a.swap(col, best);
+            determinant = -determinant;
+        }
+        let pivot = a[col][col].clone();
+        pivots.push(pivot.clone());
+        let (processed, remaining) = a.split_at_mut(col + 1);
+        let pivot_row = &processed[col];
+        for row in remaining {
+            let factor = row[col].clone() / pivot.clone();
+            for (entry, value) in row[col + 1..].iter_mut().zip(&pivot_row[col + 1..]) {
+                *entry = entry.clone() - factor.clone() * value.clone();
+                if !entry.is_finite() {
+                    return Err(failure("non-finite intermediate in minor"));
+                }
+            }
+        }
+    }
+    // Balance small and large factors to reduce intermediate under/overflow.
+    pivots.sort_by(magnitude_cmp);
+    let mut factors = pivots.into_iter();
+    while let Some(pivot) = if determinant.clone().abs() < 1.0_f64 {
+        factors.next_back()
+    } else {
+        factors.next()
+    } {
+        determinant = determinant * pivot;
+        if !determinant.is_finite() {
+            return Err(failure("minor is outside the representable range"));
+        }
+    }
+    Ok(KalkValue::Number(determinant, float!(0), None))
 }
 
 fn dot(a: &[KalkFloat], b: &[KalkFloat]) -> KalkFloat {
@@ -249,6 +469,96 @@ mod tests {
                 .map(|row| row.iter().map(|&x| KalkValue::from(x)).collect())
                 .collect(),
         )
+    }
+
+    fn vector(values: &[f64]) -> KalkValue {
+        KalkValue::Vector(values.iter().map(|&x| KalkValue::from(x)).collect())
+    }
+
+    #[test]
+    fn everyday_single_row_matrix_literal_is_a_vector() {
+        assert_eq!(rank(vector(&[1.0, 2.0])), Ok(KalkValue::from(1.0)));
+        assert_eq!(inv(vector(&[2.0])), Ok(matrix(&[&[0.5]])));
+        assert_eq!(linsolve(vector(&[2.0]), vector(&[4.0])), Ok(vector(&[2.0])));
+        assert_eq!(
+            minor(vector(&[2.0]), KalkValue::from(1.0), KalkValue::from(1.0)),
+            Ok(KalkValue::from(1.0))
+        );
+    }
+
+    #[test]
+    fn everyday_rank_inverse_and_identity() {
+        let rank_one = matrix(&[&[1.0, 2.0, 3.0], &[2.0, 4.0, 6.0]]);
+        assert_eq!(rank(rank_one), Ok(KalkValue::from(1.0)));
+        assert_eq!(
+            rank(matrix(&[&[0.0, 0.0], &[0.0, 0.0]])),
+            Ok(KalkValue::from(0.0))
+        );
+        let a = matrix(&[&[1.0, 2.0], &[3.0, 8.0]]);
+        let identity = matrix(&[&[1.0, 0.0], &[0.0, 1.0]]);
+        assert_eq!(eye(KalkValue::from(2.0)), Ok(identity.clone()));
+        let approx_inverse = inv(a.clone()).unwrap();
+        let product = real_matrix(a.mul_without_unit(&approx_inverse).unwrap()).unwrap();
+        for (i, row) in product.iter().enumerate() {
+            for (j, value) in row.iter().enumerate() {
+                let expected = if i == j { 1.0_f64 } else { 0.0_f64 };
+                assert!((value.clone() - expected).abs() < 1e-12);
+            }
+        }
+        assert!(inv(matrix(&[&[1.0, 2.0], &[1.0, 2.0]])).is_err());
+        assert!(inv(matrix(&[&[1.0, 2.0]])).is_err());
+        for n in [0.0, 1.5, 257.0, f64::INFINITY] {
+            assert!(eye(KalkValue::from(n)).is_err());
+        }
+    }
+
+    #[test]
+    fn everyday_linear_systems_cover_all_three_outcomes() {
+        let full = matrix(&[&[2.0, 0.0], &[0.0, 4.0], &[2.0, 4.0]]);
+        assert_eq!(
+            linsolve(full.clone(), vector(&[6.0, 8.0, 14.0])),
+            Ok(vector(&[3.0, 2.0]))
+        );
+        assert_eq!(
+            linsolve(full.clone(), matrix(&[&[6.0], &[8.0], &[14.0]])),
+            Ok(vector(&[3.0, 2.0]))
+        );
+        assert!(linsolve(full, vector(&[6.0])).is_err());
+        let rank_one = matrix(&[&[1.0, 2.0, 3.0], &[2.0, 4.0, 6.0]]);
+        assert_eq!(
+            linsolve(rank_one.clone(), vector(&[4.0, 8.0])),
+            Ok(KalkValue::Vector(vec![
+                vector(&[4.0, 0.0, 0.0]),
+                matrix(&[&[-2.0, -3.0], &[1.0, 0.0], &[0.0, 1.0]])
+            ])),
+        );
+        let err = linsolve(rank_one, vector(&[4.0, 9.0])).unwrap_err();
+        assert!(err.to_string().contains("no solution"));
+        let zero = matrix(&[&[0.0, 0.0], &[0.0, 0.0]]);
+        assert_eq!(
+            linsolve(zero, vector(&[0.0, 0.0])),
+            Ok(KalkValue::Vector(vec![
+                vector(&[0.0, 0.0]),
+                matrix(&[&[1.0, 0.0], &[0.0, 1.0]])
+            ]))
+        );
+    }
+
+    #[test]
+    fn everyday_minor_has_no_cofactor_sign_and_uses_one_based_indices() {
+        let a = matrix(&[&[1.0, 2.0, 3.0], &[0.0, 2.0, 4.0], &[2.0, 3.0, 1.0]]);
+        let m = minor(a.clone(), KalkValue::from(1.0), KalkValue::from(2.0)).unwrap();
+        assert_eq!(m.to_f64(), -8.0);
+        assert_eq!(
+            minor(
+                matrix(&[&[42.0]]),
+                KalkValue::from(1.0),
+                KalkValue::from(1.0)
+            ),
+            Ok(KalkValue::from(1.0))
+        );
+        assert!(minor(a.clone(), KalkValue::from(0.0), KalkValue::from(1.0)).is_err());
+        assert!(minor(a, KalkValue::from(1.0), KalkValue::from(4.0)).is_err());
     }
 
     #[test]

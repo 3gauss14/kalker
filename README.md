@@ -134,6 +134,30 @@ differentiation of a smooth path.
 These are fixed-order quadratures, not adaptive methods with error bounds.
 Use the CLI's `--raw` option to print large exact results without display rounding.
 
+## Everyday toolkit (fork)
+
+Type `help` inside the CLI for the full list of fork functions.
+
+| Function | Example or convention |
+| --- | --- |
+| `rank(A)`, `inv(A)`, `eye(n)` | Numerical rank, square matrix inverse, and identity of size 1–256. The matrix must have finite, real, unitless entries. |
+| `linsolve(A, b)` | `linsolve([1,1; 1,-1], (3,1)) = (2,1)`. The right-hand side can also be a one-column matrix. For infinitely many solutions, it returns `(x0, N)`, meaning `x = x0 + N*t` for arbitrary parameters `t`. An inconsistent system reports no solutions. This does not replace the ordinary `{x+y=3; x-y=1}` syntax. |
+| `minor(A, i, j)` | Determinant after deleting row `i` and column `j` of a square matrix. Indices start at 1. This is the minor, without the cofactor sign. |
+| `dot(u, v)`, `cross(u, v)` | Dot product and 3D cross product, e.g. `cross((1,0,0), (0,1,0)) = (0,0,1)`. |
+| `norm(v)`, `normalize(v)`, `angle(u, v)` | Euclidean norm, unit vector, and angle in radians. A zero direction is not allowed for normalization or angle. |
+| `proj(u, v)`, `dist(u, v)` | Orthogonal projection of `u` onto nonzero `v`, and Euclidean distance. |
+| `median(v)`, `variance(v)`, `stdev(v)` | Median, population variance (divide by `n`), and population standard deviation. |
+| `wmean(v, w)`, `quantile(v, p)`, `corr(x, y)` | Weighted mean with nonnegative weights and positive total; linear interpolation at index `p*(n-1)` in sorted data, with `0 <= p <= 1`; Pearson correlation (undefined for constant data). |
+| `clamp(x, a, b)` | `clamp(7, 0, 5) = 5`; requires ordered bounds. |
+| `roundto(x, n)` | Round to `n` decimal places (`-15..=15`), or to tens, hundreds, etc. for negative `n`. Ties in the evaluated value round away from zero. |
+| `lerp(a, b, t)` | `lerp(10, 20, 0.25) = 12.5`; supports extrapolation outside `0..=1`. |
+| `rat(x, maxden)` | Closest fraction within the denominator bound, returned as `(numerator, denominator)`. For example, `rat(pi, 1000) = (355, 113)`. Denominator limit: 1–1,000,000; numerator magnitude must fit within `2^53-1`. |
+| `isprime(n)`, `factor(n)`, `divisors(n)` | Primality, prime factors in order with multiplicities, and positive divisors in order. Factorization of a negative number begins with `-1`. Zero has no finite factor or divisor list. |
+| `powmod(a, b, m)` | `powmod(7, 128, 13) = 3`; uses `b >= 0` and `m > 0`. These four integer functions accept integers with magnitude at most `2^53-1`. |
+
+Use nonempty, finite, real, unitless vectors for geometry and statistics.
+Matrix rank and solutions to nearly singular systems depend on numerical precision.
+
 # Contributing
 
 ## kalk and cli (Rust)

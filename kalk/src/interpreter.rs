@@ -397,6 +397,18 @@ pub(crate) fn eval_fn_call_expr(
         context.is_approximation = true;
     }
 
+    if let Some(builtin) = prelude::everyday::lookup(&identifier.full_name) {
+        let n = builtin.arity();
+        if expressions.len() != n {
+            return Err(KalkError::IncorrectAmountOfArguments(
+                n,
+                identifier.full_name.clone(),
+                expressions.len(),
+            ));
+        }
+        return builtin.call(|index| eval_expr(context, &expressions[index], None));
+    }
+
     // Special functions
     match identifier.full_name.as_ref() {
         "sum" | "prod" => {

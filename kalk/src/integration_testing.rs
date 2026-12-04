@@ -80,6 +80,7 @@ mod tests {
     #[test_case("toolkit_algebra")]
     #[test_case("toolkit_special")]
     #[test_case("toolkit_integrals")]
+    #[test_case("everyday_scalars")]
     fn test_file(name: &str) {
         assert!(is_true(eval_file(name)));
     }
