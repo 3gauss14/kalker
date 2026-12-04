@@ -69,7 +69,10 @@ jobs:
             make
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-rust
-      - run: set -e; cargo build -p kalker --release --locked
+      - name: Build locked desktop executable
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static -C link-arg=-static' || '' }}
+        run: set -e; cargo build -p kalker --release --locked
       - run: set -e; node scripts/parity-cli.mjs "${{ matrix.binary }}"
       - if: runner.os != 'macOS'
         run: set -e; mkdir -p build && cp "${{ matrix.binary }}" "build/${{ matrix.asset }}"

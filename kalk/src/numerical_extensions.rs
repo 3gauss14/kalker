@@ -250,12 +250,21 @@ fn quad_split(ctx: &mut Context, a: &[Expr]) -> Result<KalkValue, KalkError> {
     }
     let mut opts = options(ctx, rest)?;
     let mut result = KalkValue::from(0);
+    let mut evaluations = 0;
+    let mut error = 0.0;
     for w in points.windows(2) {
         let q = estimate_values(ctx, expr, var, w[0].clone(), w[1].clone(), opts)?;
         opts.max_evaluations = opts.max_evaluations.saturating_sub(q.evaluations);
+        evaluations += q.evaluations;
+        error += crate::primitive!(q.error.clone());
         result = q.value.add_without_unit(&result)?;
     }
     finite(&result)?;
+    let panels = loc.len() - 1;
+    ctx.trace=Some((
+        format!("Split adaptive quadrature: {panels} panels, {evaluations} evaluations, sum of error estimates {error:.6e}; all requested panels completed."),
+        format!("Квадратура с разбиением: участков {panels}, вычислений {evaluations}, сумма оценок погрешности {error:.6e}; все участки завершены.")
+    ));
     Ok(result)
 }
 
@@ -532,6 +541,11 @@ fn ode(ctx: &mut Context, a: &[Expr], report: bool) -> Result<KalkValue, KalkErr
             Err(err("ODE exceeded its adaptive step budget"))
         })?;
     }
+    let error = crate::primitive!(estimated.clone());
+    ctx.trace=Some((
+        format!("Adaptive RK4: RHS evaluations {samples}, accepted steps {accepted}, rejected steps {rejected}; estimated accumulated local error {error:.6e}. Target endpoint reached."),
+        format!("Адаптивный метод Рунге — Кутты: вычислений правой части {samples}, принятых шагов {accepted}, отклонённых {rejected}; оценка суммарной локальной ошибки {error:.6e}. Конечная точка достигнута.")
+    ));
     if report {
         Ok(KalkValue::Vector(vec![
             y,

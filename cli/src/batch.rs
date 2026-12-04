@@ -4,7 +4,7 @@ use crate::{
 };
 use kalk::{kalk_value::ScientificNotationFormat, parser};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs,
     io::{self, BufRead, Read},
     path::{Component, Path, PathBuf},
@@ -107,87 +107,154 @@ pub fn check(context: &mut parser::Context, path: &str) -> Result<(), String> {
 pub fn read_script(path: &Path) -> Result<String, String> {
     let top = fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let root = top.parent().ok_or("Script must have a parent directory.")?;
-    let mut seen = HashSet::new();
-    let mut open = HashSet::new();
-    let mut size = 0;
-    expand(&top, root, &mut seen, &mut open, &mut size, 0)
+    let mut loader = ScriptLoader {
+        root,
+        seen: HashSet::new(),
+        open: HashSet::new(),
+        exports: BTreeMap::new(),
+        alias_paths: BTreeMap::new(),
+        bytes: 0,
+    };
+    loader.expand(&top, None, None, 0)
 }
 
-fn expand(
-    file: &Path,
-    root: &Path,
-    seen: &mut HashSet<PathBuf>,
-    open: &mut HashSet<PathBuf>,
-    size: &mut usize,
-    depth: usize,
-) -> Result<String, String> {
-    if !file.starts_with(root) {
-        return Err("Module resolved outside the script directory.".into());
-    }
-    if open.contains(file) {
-        return Err(format!("Circular module import: {}", file.display()));
-    }
-    if seen.contains(file) {
-        return Ok(String::new());
-    }
-    if depth > MAX_DEPTH || seen.len() + open.len() >= MAX_FILES {
-        return Err("Script import limit exceeded.".into());
-    }
-    open.insert(file.into());
-    let source = session::read_source(file)?;
-    *size = size
-        .checked_add(source.len())
-        .ok_or("Script imports exceed 1 MiB.")?;
-    if *size > MAX_SOURCE {
-        return Err("Script imports exceed 1 MiB.".into());
-    }
-    let mut script = String::new();
-    for (row, line) in source.lines().enumerate() {
-        let prefix = line.trim_start();
-        if let Some(reference) = prefix
-            .strip_prefix("use ")
-            .or_else(|| prefix.strip_prefix("use\t"))
-        {
-            let reference = reference
-                .trim()
-                .strip_prefix('"')
-                .and_then(|p| p.split_once('"'))
-                .filter(|(_, trailing)| {
-                    let tail = trailing.trim();
-                    tail.is_empty() || tail.starts_with('#')
-                })
-                .map(|(path, _)| path)
-                .ok_or_else(|| {
-                    format!(
-                        "{}:{}: expected use \"relative.kalker\"",
+struct ScriptLoader<'a> {
+    root: &'a Path,
+    seen: HashSet<(PathBuf, Option<String>)>,
+    open: HashSet<PathBuf>,
+    exports: BTreeMap<String, BTreeSet<String>>,
+    alias_paths: BTreeMap<String, PathBuf>,
+    bytes: usize,
+}
+
+impl ScriptLoader<'_> {
+    fn expand(
+        &mut self,
+        file: &Path,
+        alias: Option<&str>,
+        scope: Option<&str>,
+        depth: usize,
+    ) -> Result<String, String> {
+        use kalk::script_namespace;
+        if !file.starts_with(self.root) {
+            return Err("Module resolved outside the script directory.".into());
+        }
+        if self.open.contains(file) {
+            return Err(format!("Circular module import: {}", file.display()));
+        }
+        let key = (file.to_owned(), alias.or(scope).map(str::to_owned));
+        if let Some(name) = alias {
+            if !script_namespace::valid_name(name)
+                || self
+                    .alias_paths
+                    .get(name)
+                    .is_some_and(|previous| previous != file)
+            {
+                return Err(format!("Duplicate or invalid module alias: {name}"));
+            }
+            self.alias_paths
+                .entry(name.into())
+                .or_insert_with(|| file.into());
+        }
+        if self.seen.contains(&key) {
+            return Ok(String::new());
+        }
+        if depth > MAX_DEPTH || self.seen.len() + self.open.len() >= MAX_FILES {
+            return Err("Script import limit exceeded.".into());
+        }
+        self.open.insert(file.into());
+        let source = session::read_source(file)?;
+        self.bytes = self
+            .bytes
+            .checked_add(source.len())
+            .ok_or("Script imports exceed 1 MiB.")?;
+        if self.bytes > MAX_SOURCE {
+            return Err("Script imports exceed 1 MiB.".into());
+        }
+        let mut script = String::new();
+        for (row, line) in source.lines().enumerate() {
+            let prefix = line.trim_start();
+            if let Some(reference) = prefix
+                .strip_prefix("use ")
+                .or_else(|| prefix.strip_prefix("use\t"))
+            {
+                let (reference, tail) = reference
+                    .trim()
+                    .strip_prefix('"')
+                    .and_then(|p| p.split_once('"'))
+                    .ok_or_else(|| {
+                        format!(
+                            "{}:{}: expected use \"relative.kalker\" [as name]",
+                            file.display(),
+                            row + 1
+                        )
+                    })?;
+                let tail = tail
+                    .split_once('#')
+                    .map_or(tail, |(before, _)| before)
+                    .trim();
+                let child_alias = if tail.is_empty() {
+                    None
+                } else {
+                    let rest = tail
+                        .strip_prefix("as ")
+                        .ok_or("An import alias must be written as: as name")?
+                        .trim();
+                    if scope.is_some() || alias.is_some() {
+                        return Err(
+                            "An aliased module may include only unaliased definition files.".into(),
+                        );
+                    }
+                    Some(rest)
+                };
+                let relative = Path::new(reference);
+                if relative.extension().and_then(|v| v.to_str()) != Some("kalker")
+                    || relative
+                        .components()
+                        .any(|c| !matches!(c, Component::Normal(_)))
+                {
+                    return Err(format!(
+                        "{}:{}: import must use a relative .kalker path without '..'",
                         file.display(),
                         row + 1
-                    )
-                })?;
-            let relative = Path::new(reference);
-            if relative.extension().and_then(|v| v.to_str()) != Some("kalker")
-                || relative
-                    .components()
-                    .any(|c| !matches!(c, Component::Normal(_)))
-            {
-                return Err(format!(
-                    "{}:{}: import must use a relative .kalker path without '..'",
-                    file.display(),
-                    row + 1
-                ));
+                    ));
+                }
+                let candidate = file.parent().ok_or("No script directory.")?.join(relative);
+                let resolved = fs::canonicalize(&candidate)
+                    .map_err(|e| format!("{}: {e}", candidate.display()))?;
+                script.push_str(&self.expand(
+                    &resolved,
+                    child_alias,
+                    alias.or(scope),
+                    depth + 1,
+                )?);
+            } else {
+                let line = line.split_once('#').map_or(line, |(before, _)| before);
+                if line.contains("::") {
+                    if scope.is_some() || alias.is_some() {
+                        return Err("An aliased module cannot refer to other namespaces.".into());
+                    }
+                    script.push_str(
+                        &script_namespace::link_references(line, &self.exports).map_err(|e| {
+                            format!("{}:{}: {}", file.display(), row + 1, e.localized(active()))
+                        })?,
+                    );
+                } else {
+                    script.push_str(line);
+                }
             }
-            let candidate = file.parent().ok_or("No script directory.")?.join(relative);
-            let resolved = fs::canonicalize(&candidate)
-                .map_err(|e| format!("{}: {e}", candidate.display()))?;
-            script.push_str(&expand(&resolved, root, seen, open, size, depth + 1)?);
-        } else {
-            script.push_str(line.split_once('#').map_or(line, |(before, _)| before));
+            script.push('\n');
         }
-        script.push('\n');
+        self.open.remove(file);
+        self.seen.insert(key);
+        if let Some(alias) = alias {
+            let (rewritten, exports) = script_namespace::qualify(&script, alias)
+                .map_err(|e| format!("{}: {}", file.display(), e.localized(active())))?;
+            self.exports.insert(alias.into(), exports);
+            return Ok(rewritten);
+        }
+        Ok(script)
     }
-    open.remove(file);
-    seen.insert(file.into());
-    Ok(script)
 }
 
 fn decimal_literal(text: &str) -> bool {
@@ -354,7 +421,7 @@ pub fn check_answer(
     precision: u32,
 ) -> Result<(), String> {
     use kalk::ast::Stmt;
-    use kalk::kalk_value::KalkValue;
+    use kalk::kalk_value::KalkValue as Value;
     let expression = |context: &mut parser::Context, text: &str| {
         let statements =
             parser::parse(&mut context.fork(), text).map_err(|e| e.localized(active()))?;
@@ -365,61 +432,96 @@ pub fn check_answer(
             )
             .into());
         }
-        let value = output::evaluate(&mut context.fork(), text, precision, 10)?
-            .ok_or(tr("Expected a value.", "Ожидается результат."))?;
-        if !matches!(value.value(), KalkValue::Number(..)) || !value.value().is_finite() {
-            return Err(tr(
-                "Answer checking requires finite scalar results.",
-                "Для проверки нужны конечные скалярные результаты.",
-            )
-            .into());
-        }
-        Ok::<_, String>(value)
+        output::evaluate(&mut context.fork(), text, precision, 10)?
+            .ok_or_else(|| tr("Expected a value.", "Ожидается результат.").to_owned())
     };
     let a = expression(context, expected)?;
     let b = expression(context, answer)?;
-    if a.value().get_unit() != b.value().get_unit() {
-        return Err(tr("Answer units differ.", "Единицы в ответах различаются.").into());
+    let signatures = (
+        parser::answer_signature(context, expected),
+        parser::answer_signature(context, answer),
+    );
+    let yes = tr("Answers are exactly equal.", "Ответы точно совпадают.");
+    let no = tr(
+        "Answers are proven different.",
+        "Ответы доказуемо различаются.",
+    );
+    if let (Some(a), Some(b)) = signatures {
+        if a == b {
+            println!("{yes}");
+            return Ok(());
+        }
+        return Err(no.into());
     }
-    // Textual exact forms come only from established exact rules, never from decimal similarity.
-    if let (Some(a_exact), Some(b_exact)) = (a.exact_form(), b.exact_form()) {
-        if a_exact == b_exact {
-            println!(
-                "{}",
-                tr("Answers are exactly equal.", "Ответы точно совпадают.")
-            );
+    if let (Some(x), Some(y)) = (a.exact_form(), b.exact_form()) {
+        if x == y {
+            println!("{yes}");
             return Ok(());
         }
     }
-    let delta = expression(context, &format!("({expected})-({answer})"))?;
-    if let Some(exact) = delta.exact_form() {
-        if exact == "0" {
-            println!(
-                "{}",
-                tr("Answers are exactly equal.", "Ответы точно совпадают.")
-            );
+    if let (Value::Boolean(x), Value::Boolean(y)) = (a.value(), b.value()) {
+        if x == y {
+            println!("{yes}");
             return Ok(());
         }
-        return Err(tr(
-            "Answers are proven different.",
-            "Ответы доказуемо различаются.",
-        )
-        .into());
+        return Err(no.into());
     }
-    let norm = |r: &kalk::calculation_result::CalculationResult| {
-        let KalkValue::Number(re, im, _) = r.value() else {
-            unreachable!("scalar is checked above");
-        };
-        re.clone().hypot(im)
-    };
-    let difference = norm(&delta);
-    let scale = norm(&a).max(&norm(&b)).clone();
-    if scale.is_finite() && difference.is_finite() && difference <= scale * 1e-10 {
+    fn close(
+        a: &Value,
+        b: &Value,
+        largest: &mut kalk::kalk_value::KalkFloat,
+        depth: usize,
+    ) -> Result<bool, String> {
+        if depth > 64 {
+            return Err("Answer structure is nested too deeply.".into());
+        }
+        match (a, b) {
+            (Value::Number(ar, ai, au), Value::Number(br, bi, bu)) if au == bu => {
+                if !a.is_finite() || !b.is_finite() {
+                    return Err(tr(
+                        "Answer components must be finite.",
+                        "Компоненты ответа должны быть конечными.",
+                    )
+                    .into());
+                }
+                let delta = (ar.clone() - br).hypot(&(ai.clone() - bi));
+                let scale = ar.clone().hypot(ai).max(&br.clone().hypot(bi)).clone();
+                if delta > *largest {
+                    *largest = delta.clone();
+                }
+                Ok(delta.is_finite() && delta <= scale * 1e-10)
+            }
+            (Value::Vector(a), Value::Vector(b)) if a.len() == b.len() => {
+                let mut all = true;
+                for (a, b) in a.iter().zip(b) {
+                    all &= close(a, b, largest, depth + 1)?;
+                }
+                Ok(all)
+            }
+            (Value::Matrix(a), Value::Matrix(b))
+                if a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.len() == b.len()) =>
+            {
+                let mut all = true;
+                for (a, b) in a.iter().flatten().zip(b.iter().flatten()) {
+                    all &= close(a, b, largest, depth + 1)?;
+                }
+                Ok(all)
+            }
+            (Value::Boolean(a), Value::Boolean(b)) => Ok(a == b),
+            _ => Err(tr(
+                "Answer shape, type or units differ.",
+                "Тип, форма или единицы ответа различаются.",
+            )
+            .into()),
+        }
+    }
+    let mut largest = kalk::kalk_value::KalkFloat::with_val(53, 0);
+    if close(a.value(), b.value(), &mut largest, 0)? {
         println!(
-            "{} {difference:.6e}",
+            "{} {largest:.6e}",
             tr(
-                "Numerically close, not proven equal; absolute difference:",
-                "Численно близки, равенство не доказано. Абсолютное расхождение:"
+                "Numerically close, not proven equal; maximum absolute difference:",
+                "Численно близки, равенство не доказано. Максимальное абсолютное расхождение:"
             )
         );
         Ok(())
@@ -430,4 +532,129 @@ pub fn check_answer(
         )
         .into())
     }
+}
+
+/// Parser-only diagnostics for editors. Always speak one JSON record and
+/// never load project startup defaults or evaluate the document.
+pub fn editor_check() -> Result<(), String> {
+    let mut bytes = Vec::new();
+    io::stdin()
+        .lock()
+        .take((MAX_SOURCE + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > MAX_SOURCE {
+        emit_error("input_too_large", "Editor input exceeds 1 MiB.");
+        return Ok(());
+    }
+    let source = match std::str::from_utf8(&bytes) {
+        Ok(source) => source,
+        Err(_) => {
+            emit_error("invalid_utf8", "Editor input must be UTF-8.");
+            return Ok(());
+        }
+    };
+    let mut context = parser::Context::new();
+    fn diagnostic(line: usize, column: usize, code: &str, message: &str) {
+        println!("{{\"schema\":1,\"diagnostics\":[{{\"line\":{line},\"column\":{column},\"code\":{},\"message\":{}}}]}}",
+            output::quote(code),output::quote(message));
+    }
+    let mut aliases = BTreeSet::new();
+    let mut lines = Vec::new();
+    for (row, line) in source.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if let Some(reference) = trimmed
+            .strip_prefix("use ")
+            .or_else(|| trimmed.strip_prefix("use\t"))
+        {
+            let args = reference
+                .trim()
+                .strip_prefix('"')
+                .and_then(|p| p.split_once('"'));
+            let Some((file, rest)) = args else {
+                diagnostic(
+                    row,
+                    0,
+                    "syntax_error",
+                    tr(
+                        "Expected a quoted relative module path.",
+                        "Ожидается относительный путь к модулю в кавычках.",
+                    ),
+                );
+                return Ok(());
+            };
+            let file = Path::new(file);
+            if file.extension().and_then(|p| p.to_str()) != Some("kalker")
+                || file
+                    .components()
+                    .any(|c| !matches!(c, Component::Normal(_)))
+            {
+                diagnostic(
+                    row,
+                    0,
+                    "syntax_error",
+                    tr(
+                        "Module import must name a relative .kalker file.",
+                        "Для импорта нужен относительный путь к файлу .kalker.",
+                    ),
+                );
+                return Ok(());
+            }
+            let rest = rest.split_once('#').map_or(rest, |(a, _)| a).trim();
+            if !rest.is_empty() {
+                let Some(alias) = rest
+                    .strip_prefix("as ")
+                    .map(str::trim)
+                    .filter(|a| kalk::script_namespace::valid_name(a))
+                else {
+                    diagnostic(
+                        row,
+                        0,
+                        "syntax_error",
+                        tr(
+                            "Expected as followed by a module alias.",
+                            "Ожидается as, затем имя модуля.",
+                        ),
+                    );
+                    return Ok(());
+                };
+                if !aliases.insert(alias.to_owned()) {
+                    diagnostic(
+                        row,
+                        0,
+                        "syntax_error",
+                        tr("Duplicate module alias.", "Имя модуля уже использовано."),
+                    );
+                    return Ok(());
+                }
+            }
+            lines.push(String::new());
+        } else {
+            let code = line.split_once('#').map_or(line, |(a, _)| a);
+            match kalk::script_namespace::mask_links_for_editor(code, &aliases) {
+                Ok(line) => lines.push(line),
+                Err(e) => {
+                    diagnostic(row, 0, e.code(), &e.localized(active()));
+                    return Ok(());
+                }
+            }
+        }
+    }
+    let source = lines.join("\n");
+    if let Err(error) = parser::parse(&mut context, &source) {
+        let offset = context.error_offset().unwrap_or(0);
+        let prefix: String = source.chars().take(offset).collect();
+        let line = prefix.bytes().filter(|&b| b == b'\n').count();
+        let column = prefix
+            .rsplit('\n')
+            .next()
+            .unwrap_or_default()
+            .encode_utf16()
+            .count();
+        println!("{{\"schema\":1,\"diagnostics\":[{{\"line\":{line},\"column\":{column},\"code\":{},\"message\":{}}}]}}",
+            output::quote(error.code()),output::quote(&error.localized(active())));
+    } else {
+        println!("{{\"schema\":1,\"diagnostics\":[]}}");
+    }
+    Ok(())
 }

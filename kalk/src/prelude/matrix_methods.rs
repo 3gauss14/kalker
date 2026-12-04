@@ -1,3 +1,5 @@
+use std::convert::TryInto;
+
 use crate::{
     errors::KalkError,
     float,
@@ -287,6 +289,91 @@ fn trace_rref(x: KalkValue, operations: bool) -> Result<KalkValue, KalkError> {
     let mut trace = Some(Trace::new(operations));
     reduce(a, columns, &mut trace, false)?;
     Ok(KalkValue::Vector(trace.expect("trace requested").frames))
+}
+
+fn row_apply(mut a: Matrix, op: KalkValue) -> Result<Matrix, KalkError> {
+    let KalkValue::Vector(fields) = op else {
+        return Err(failure(
+            "row operation must be (code, target, source, factor)",
+        ));
+    };
+    let [code, target, source, factor]: [KalkValue; 4] = fields
+        .try_into()
+        .map_err(|_| failure("row operation must be (code, target, source, factor)"))?;
+    let code = checked_index(code, 3)?;
+    let target = checked_index(target, a.len())? - 1;
+    let factor = real_entry(factor)?;
+    if code == 2 {
+        if real_entry(source)? != 0.0 || factor == 0.0 {
+            return Err(failure("division requires source 0 and a nonzero factor"));
+        }
+        for entry in &mut a[target] {
+            *entry = entry.clone() / &factor;
+        }
+    } else {
+        let source = checked_index(source, a.len())? - 1;
+        if target == source {
+            return Err(failure("swap and elimination require distinct rows"));
+        }
+        if code == 1 {
+            if factor != 0.0 {
+                return Err(failure("row swap requires factor 0"));
+            }
+            a.swap(target, source);
+        } else {
+            let from = a[source].clone();
+            for (entry, source_entry) in a[target].iter_mut().zip(from) {
+                *entry = entry.clone() - factor.clone() * source_entry;
+            }
+        }
+    }
+    if a[target].iter().any(|entry| !entry.is_finite()) {
+        return Err(failure("non-finite result of row operation"));
+    }
+    Ok(a)
+}
+
+/// Replay an elementary row operation using the codes from rref_ops:
+/// swap (1), divide (2), or subtract factor × source from target (3).
+pub fn rowop(a: KalkValue, op: KalkValue) -> Result<KalkValue, KalkError> {
+    Ok(matrix_value(&row_apply(real_matrix_or_row(a)?, op)?))
+}
+
+/// Compare a learner's matrix with the result of one row operation.
+/// Returns (matches at native precision, maximum absolute entrywise error).
+pub fn rowverify(a: KalkValue, b: KalkValue, op: KalkValue) -> Result<KalkValue, KalkError> {
+    let a = real_matrix_or_row(a)?;
+    let b = real_matrix_or_row(b)?;
+    let width = a[0].len();
+    if a.len() != b.len() || width != b[0].len() {
+        return Err(KalkError::IncompatibleVectorsMatrixes);
+    }
+    let (a_eps, b_eps) = (tolerance(&a, width), tolerance(&b, width));
+    let eps = if a_eps <= b_eps { a_eps } else { b_eps };
+    let expected = row_apply(a, op)?;
+    let mut maximum = float!(0);
+    let mut matches = true;
+    for (x, y) in expected.iter().flatten().zip(b.iter().flatten()) {
+        let error = (x.clone() - y).abs();
+        if !error.is_finite() {
+            return Err(failure("row verification error is outside numeric range"));
+        }
+        let x = x.clone().abs();
+        let y = y.clone().abs();
+        let scale = if x >= y { x } else { y };
+        // Divide the error by scale instead of multiplying scale by epsilon
+        // so that comparisons remain meaningful for tiny normal values.
+        if scale != 0.0 && error.clone() / scale > eps {
+            matches = false;
+        }
+        if error > maximum {
+            maximum = error;
+        }
+    }
+    Ok(KalkValue::Vector(vec![
+        KalkValue::Boolean(matches),
+        number(maximum),
+    ]))
 }
 
 /// Numerical rank under the same pivot tolerance as rref.
@@ -795,6 +882,28 @@ mod tests {
     }
 
     #[test]
+    fn learner_can_replay_and_verify_arbitrary_row_operations() {
+        let start = matrix(&[&[1., 2., 3.], &[4., 5., 6.], &[0., 2., 8.]]);
+        let swap = vector(&[1., 1., 3., 0.]);
+        let a = rowop(start, swap).unwrap();
+        assert_eq!(a, matrix(&[&[0., 2., 8.], &[4., 5., 6.], &[1., 2., 3.]]));
+        let scale = vector(&[2., 1., 0., 2.]);
+        let b = rowop(a.clone(), scale).unwrap();
+        assert_eq!(b, matrix(&[&[0., 1., 4.], &[4., 5., 6.], &[1., 2., 3.]]));
+        for (factor, correct) in [(2., true), (3., false)] {
+            let op = vector(&[3., 2., 1., factor]);
+            let claimed = matrix(&[&[0., 1., 4.], &[4., 3., -2.], &[1., 2., 3.]]);
+            let KalkValue::Vector(result) = rowverify(b.clone(), claimed, op).unwrap() else {
+                panic!()
+            };
+            assert_eq!(result[0], KalkValue::Boolean(correct));
+            assert_eq!(result[1].to_f64(), if correct { 0. } else { 4. });
+        }
+        assert!(rowop(b.clone(), vector(&[2., 1., 0., 0.])).is_err());
+        assert!(rowop(b, vector(&[3., 1., 1., 1.])).is_err());
+    }
+
+    #[test]
     fn orthogonalization_returns_unit_columns() {
         let q =
             real_matrix(orthogonalize(matrix(&[&[2.0, 1.0], &[2.0, 3.0], &[1.0, 4.0]])).unwrap())
@@ -923,6 +1032,6 @@ mod tests {
 
 mod advanced;
 pub(crate) use advanced::{
-    charpoly, cholesky, detq, eigencheck, eigh, invq, leastsq, linsolve_method, linsolveq, lu,
+    charpoly, cholesky, detq, eig, eigencheck, eigh, invq, leastsq, linsolve_method, linsolveq, lu,
     matcond, matnorms, pinv, qr, rrefq, sparsemv, svd, tridisolve,
 };

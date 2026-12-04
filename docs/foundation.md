@@ -84,3 +84,60 @@ expressions. Choose a language with the existing selector.
   The web interface copies plain output and imports/exports the common
   language and base settings via a small TOML file.
 - `kalker --simplify-real x "sqrt(x^2)"` rewrites a small set of real-variable identities without evaluating the expression.
+
+## Roadmap extensions
+
+- `use "linear.kalker" as lin` links a definitions-only local module. Refer to
+  it as `lin::f(2)`. Parameters may not shadow an export, and aliased modules
+  may include unaliased definition files but not refer to another namespace.
+  Paths must remain inside the script directory; the linker never evaluates
+  module source while checking.
+- `kalker --editor-check` accepts a document on stdin and returns JSON
+  diagnostics with zero-based UTF-16 locations. It parses only and loads no
+  user initialization. The local VS Code extension uses this in trusted
+  workspaces; run the check-file task to resolve namespaced imports on disk.
+- `--answer-check` accepts finite scalars, Boolean values, matrices and vectors.
+  It proves equality when both sources have exact rational/Boolean signatures;
+  otherwise it reports numerical agreement, not a proof.
+- `verify_precision(expr[,digits[,attempts]])` increases working precision
+  until two successive estimates agree at the target scale or the budget
+  is exhausted. It reports its stopping reason through `:why`.
+- Independent 80-decimal-digit mpmath references cover values near poles,
+  both sides of complex cuts, branch points and extreme tails in
+  [special-reference.tsv](../kalk/tests/data/special-reference.tsv).
+  `python3 scripts/reference-special.py` regenerates the data with mpmath.
+
+## Symbolic commands and tutoring
+
+Use `kalker symbolic diff "sin(x^2)" x` for a symbolic derivative or
+`kalker symbolic anti "cos(x)" x` for a checked antiderivative.
+The full positional signature is `kalker symbolic OP EXPR VARIABLE [POINT_OR_REPLACEMENT] [ORDER] [ASSUMPTION]`.
+Use `_` as the missing-point placeholder. The assumption defaults to `real`;
+`positive`, `nonnegative` and `nonzero` restrict rules further.
+Unsupported forms return a diagnostic rather than silently making a
+numerical approximation or applying an identity on the wrong branch.
+
+Start an interactive exercise with `kalker tutor matrix 42` (also
+`calculus`, `number-theory` or `combinatorics`). The tutor only reveals
+the next hint or the full solution when asked.
+
+Use `--auto-precision N` (or `:autoprec N` in the REPL) to opt into automatic
+higher-precision retries for finite approximate scalars on the desktop backend.
+The target is a numerical agreement criterion, not a proof of N correct digits.
+`:why` records the actual retry count, working precision and stop condition.
+
+A terminal with ANSI color distinguishes exact, approximate and unclassified
+output. `NO_COLOR` disables the status styling; `KALKER_BADGES=0` hides the
+unclassified label. Web presentation has a selectable theme and result badges.
+
+Use `eig([0,-1;1,0])` for the eigenvalues, eigenvector columns and absolute
+residuals of a real, possibly nonsymmetric square matrix up to 24×24.
+`rowop` applies a single stated operation, and `rowverify` checks a proposed
+next matrix. In `kalker tutor matrix 42` the tutor presents the operations
+one at a time and waits for the learner's matrix.
+
+Exact bounded interval expressions work with `interval(lo,hi)` or
+`uncertainty(center,radius)` and arithmetic. Use `uncertainty_linear` for
+a linear covariance model. For coherent SI quantities, try
+`2 kg·m/s² + 3 N`. Explicit `to` targets must be coherent: for example,
+`1 N to kg·m/s²`. A prefixed input such as `3 cm` is normalized to meters.

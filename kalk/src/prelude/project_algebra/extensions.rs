@@ -3,65 +3,104 @@ use crate::{errors::KalkError, kalk_value::KalkValue, prelude};
 use num_rational::BigRational;
 use num_traits::Zero;
 type Value = Result<KalkValue, KalkError>;
-type Interval = [BigRational; 2];
+use crate::{intervals::Interval, lexer::TokenKind};
+use std::convert::{TryFrom, TryInto};
 
 fn interval(value: KalkValue) -> Result<Interval, KalkError> {
-    let v = vector(value)?;
-    if v.len() != 2 {
-        return Err(error("An interval is [lower,upper]"));
-    }
-    let lo = fraction(v[0].clone())?;
-    let hi = fraction(v[1].clone())?;
-    if lo > hi {
-        return Err(error("Interval lower bound exceeds the upper bound"));
-    }
-    Ok([lo, hi])
+    let [a, b]: [KalkValue; 2] = vector(value)?
+        .try_into()
+        .map_err(|_| error("An interval is [lower,upper]"))?;
+    Interval::new(fraction(a)?, fraction(b)?)
 }
-fn pack(lo: BigRational, hi: BigRational) -> Value {
-    Ok(v([out_fraction(&lo)?, out_fraction(&hi)?]))
+pub fn interval_construct(a: KalkValue, b: KalkValue) -> Value {
+    Interval::new(fraction(a)?, fraction(b)?)?.to_value()
 }
 pub fn interval_add(a: KalkValue, b: KalkValue) -> Value {
-    let [a, b0] = interval(a)?;
-    let [c, d] = interval(b)?;
-    pack(a + c, b0 + d)
+    interval(a)?
+        .binary(&TokenKind::Plus, interval(b)?)?
+        .to_value()
 }
 pub fn interval_sub(a: KalkValue, b: KalkValue) -> Value {
-    let [a, b0] = interval(a)?;
-    let [c, d] = interval(b)?;
-    pack(a - d, b0 - c)
-}
-fn products(a: Interval, b: Interval) -> Value {
-    let products = [&a[0] * &b[0], &a[0] * &b[1], &a[1] * &b[0], &a[1] * &b[1]];
-    let lo = products
-        .iter()
-        .min()
-        .ok_or_else(|| error("Empty interval"))?
-        .clone();
-    let hi = products
-        .iter()
-        .max()
-        .ok_or_else(|| error("Empty interval"))?
-        .clone();
-    pack(lo, hi)
+    interval(a)?
+        .binary(&TokenKind::Minus, interval(b)?)?
+        .to_value()
 }
 pub fn interval_mul(a: KalkValue, b: KalkValue) -> Value {
-    products(interval(a)?, interval(b)?)
+    interval(a)?
+        .binary(&TokenKind::Star, interval(b)?)?
+        .to_value()
 }
 pub fn interval_div(a: KalkValue, b: KalkValue) -> Value {
-    let [lo, hi] = interval(b)?;
-    let zero = BigRational::zero();
-    if lo <= zero && hi >= zero {
-        return Err(error("An interval divisor may not contain zero"));
-    }
-    products(interval(a)?, [hi.recip(), lo.recip()])
+    interval(a)?
+        .binary(&TokenKind::Slash, interval(b)?)?
+        .to_value()
+}
+pub fn interval_pow(a: KalkValue, b: KalkValue) -> Value {
+    let n = i32::try_from(integer(b)?)
+        .map_err(|_| error("Expected interval power between -64 and 64"))?;
+    interval(a)?.power(n)?.to_value()
 }
 pub fn uncertainty(value: KalkValue, radius: KalkValue) -> Value {
-    let center = fraction(value)?;
-    let radius = fraction(radius)?;
-    if radius < BigRational::zero() {
-        return Err(error("An uncertainty radius must be nonnegative"));
+    Interval::radius(fraction(value)?, fraction(radius)?)?.to_value()
+}
+
+/// First-order statistical propagation for a linear contrast: w^T Cov w.
+/// Exact LDLᵀ Schur complements validate positive semidefiniteness, including
+/// singular matrices (e.g. perfectly correlated variables).
+pub fn uncertainty_linear(weights: KalkValue, covariance: KalkValue) -> Value {
+    let w = vector(weights)?
+        .into_iter()
+        .map(fraction)
+        .collect::<Result<Vec<_>, _>>()?;
+    let n = w.len();
+    let rows = match covariance {
+        KalkValue::Matrix(rows) => rows,
+        KalkValue::Vector(rows) => rows
+            .into_iter()
+            .map(vector)
+            .collect::<Result<Vec<_>, _>>()?,
+        _ => return Err(error("Expected a covariance matrix")),
+    };
+    if n == 0 || n > 16 || rows.len() != n || rows.iter().any(|row| row.len() != n) {
+        return Err(error("Covariance must be square and match 1 to 16 weights"));
     }
-    pack(&center - &radius, center + radius)
+    let mut m = rows
+        .into_iter()
+        .map(|row| row.into_iter().map(fraction).collect::<Result<Vec<_>, _>>())
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut var = BigRational::zero();
+    for i in 0..n {
+        for j in 0..n {
+            if m[i][j] != m[j][i] {
+                return Err(error("Covariance matrix must be symmetric"));
+            }
+            var += &w[i] * &m[i][j] * &w[j];
+        }
+    }
+    let psd = || error("Covariance matrix must be positive semidefinite");
+    for i in 0..n {
+        let pivot = m[i][i].clone();
+        if pivot < BigRational::zero() {
+            return Err(psd());
+        }
+        if pivot.is_zero() {
+            if (i + 1..n).any(|j| !m[i][j].is_zero()) {
+                return Err(psd());
+            }
+            continue;
+        }
+        for r in i + 1..n {
+            for c in r..n {
+                let correction = &m[i][r] * &m[i][c] / &pivot;
+                m[r][c] -= correction;
+                let entry = m[r][c].clone();
+                m[c][r] = entry;
+            }
+        }
+    }
+    let value = crate::exact::numeric_value(&var, 128)
+        .ok_or_else(|| error("Variance cannot be represented"))?;
+    Ok(v([out_fraction(&var)?, prelude::sqrt(value)?]))
 }
 fn branch_log(z: KalkValue, k: KalkValue) -> Value {
     let k = integer(k)?;

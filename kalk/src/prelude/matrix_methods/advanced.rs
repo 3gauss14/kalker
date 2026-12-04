@@ -555,28 +555,8 @@ pub fn eigh(a: KalkValue) -> Result<KalkValue> {
     finite(lambda.iter().chain(&residuals).copied())?;
     Ok(values(vec![v(&lambda), m(&ordered), v(&residuals)]))
 }
-/// Return (absolute residual, relative backward residual) for a real eigenpair.
-pub fn eigencheck(a: KalkValue, lambda: KalkValue, u: KalkValue) -> Result<KalkValue> {
-    let a = array(a)?;
-    let k = sw(&a)?;
-    let lambda = checked(&real_entry(lambda)?)?;
-    let u = vector(u, k, "eigenvector")?;
-    let uu = norm(u.iter().copied());
-    if uu == 0. || !uu.is_finite() {
-        return Err(failure("eigenvector must have a finite nonzero norm"));
-    }
-    let scale_factor = magnitude(&a).max(lambda.abs());
-    if scale_factor == 0. {
-        return Ok(v(&[0., 0.]));
-    }
-    let a = scale(&a, scale_factor);
-    let lambda = lambda / scale_factor;
-    let u: Vec<_> = u.iter().map(|x| x / uu).collect();
-    let residual = norm(a.iter().zip(&u).map(|(row, &x)| dot(row, &u) - lambda * x));
-    let absolute = (residual * scale_factor) * uu;
-    finite([absolute])?;
-    Ok(v(&[absolute, residual / (norm_rows(&a) + lambda.abs())]))
-}
+mod general;
+pub use general::{eig, eigencheck};
 // A power-of-two scale avoids an initial rounding error for binary input.
 fn binary_scale(value: f64) -> f64 {
     let magnitude = value.abs().to_bits();

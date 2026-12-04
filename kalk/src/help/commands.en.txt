@@ -41,3 +41,4 @@ Existing configuration files
   :copy [plain|latex|markdown]   Copy the last result through the system clipboard.
   :display N|auto                Choose significant output digits independently of working precision.
   help examples TOPIC           Show a runnable function example and a related category example.
+  :autoprec N|off                 Retry approximate scalar calculations with a target digit count.

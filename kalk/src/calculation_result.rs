@@ -102,6 +102,17 @@ impl CalculationResult {
         self.trace = trace;
     }
 
+    pub(crate) fn append_trace(&mut self, en: String, ru: String) {
+        if let Some((a, b)) = &mut self.trace {
+            a.push('\n');
+            a.push_str(&en);
+            b.push('\n');
+            b.push_str(&ru);
+        } else {
+            self.trace = Some((en, ru));
+        }
+    }
+
     /// Explain the provenance without claiming a certified numerical error bound.
     #[wasm_bindgen(js_name = explanation)]
     pub fn explanation(&self) -> String {

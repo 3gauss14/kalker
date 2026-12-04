@@ -1,6 +1,6 @@
 import init, { Context, localizedHelpText } from "../../kalk/pkg/kalk.js";
 import { normalizeLanguage, text } from "./language.mjs";
-type Request = { input: string; base: number; language?: string };
+type Request = { input: string; base: number; language?: string; angleUnit?: string };
 
 const channel = self as unknown as {
     onmessage: (event: MessageEvent<Request>) => void;
@@ -10,7 +10,8 @@ const channel = self as unknown as {
 async function start() {
     try {
         await init();
-        const context = new Context();
+        let context = new Context();
+        let angleUnit = "rad";
         let explanation: Record<string, string> | undefined;
         channel.onmessage = ({ data }: MessageEvent<Request>) => {
             try {
@@ -24,18 +25,27 @@ async function start() {
                     channel.postMessage({ type: "result", value: explanation?.[language] ?? text(language, "No previous result.", "Предыдущего результата пока нет.") });
                     return;
                 }
+                const nextAngle = data.angleUnit === "deg" ? "deg" : "rad";
+                if (angleUnit !== nextAngle) {
+                    context = context.set_angle_unit(nextAngle);
+                    angleUnit = nextAngle;
+                }
                 const result = context.evaluateLocalized(data.input, language);
                 let value: string | undefined;
+                let math: object | undefined;
                 if (result) {
                     try {
                         if (!result.setRadix(data.base)) throw new Error(text(language, "Invalid base.", "Недопустимое основание системы счисления."));
+                        const exact = result.exactForm();
                         value = result.toPrettyString();
+                        math = { kind: "math", value, exact,
+                            status: exact !== undefined ? "exact" : result.isApproximation() ? "approximate" : "unknown" };
                         explanation = { en: result.explanation(), ru: result.localizedExplanation("ru") };
                     } finally {
                         result.free();
                     }
                 }
-                channel.postMessage({ type: "result", value });
+                channel.postMessage({ type: "result", value, math });
             } catch (error) {
                 channel.postMessage({
                     type: "result",

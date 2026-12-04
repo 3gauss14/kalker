@@ -438,6 +438,11 @@ fn eval_repl(
             repl.report.current("format", arg);
             return Ok(());
         }
+        ":autoprec" => {
+            output::auto_precision(arg)?;
+            repl.report.current("auto_precision", arg);
+            return Ok(());
+        }
         ":display" => {
             output::display_digits(arg)?;
             repl.report.current("display_digits", arg);

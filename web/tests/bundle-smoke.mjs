@@ -29,9 +29,9 @@ const ready = next();
 runInContext(await readFile(new URL(worker, build), "utf-8"), realm);
 assert.equal((await ready).type, "ready");
 
-async function calc(input, base = 10, language = "en") {
+async function calc(input, base = 10, language = "en", angleUnit = "rad") {
     const result = next();
-    realm.onmessage({ data: { input, base, language } });
+    realm.onmessage({ data: { input, base, language, angleUnit } });
     return result;
 }
 
@@ -50,4 +50,10 @@ assert.match((await calc("help система уравнений", 10, "ru")).va
 assert.match((await calc("ztea(2)", 10, "ru")).error, /Возможно, имелось в виду/u);
 assert.match((await calc(":why", 10, "ru")).value, /Вычисление выполнено точно/u);
 assert.match((await calc("help zeta", 10, "en")).value, /Riemann/u);
+assert.equal((await calc("1/3")).math.exact, "1/3");
+assert.equal((await calc("sin(1)")).math.status, "approximate");
+assert.equal((await calc("true")).math.status, "unknown");
+assert.equal((await calc("help zeta")).math, undefined);
+assert.equal((await calc("cos(180)", 10, "en", "deg")).value, "= -1");
+assert.equal((await calc("v+1")).value, "= 12");
 console.log("Production worker evaluated fork functions, multiline input, and retained variables.");

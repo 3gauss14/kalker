@@ -7,8 +7,11 @@ param(
     [string] $Artifact,
     [ValidatePattern('^[0-9A-Fa-f]{64}$')]
     [string] $ExpectedSha256,
-    [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+$')]
+    [ValidatePattern('^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-exp\.(0|[1-9][0-9]*))?$')]
     [string] $Version,
+    [ValidateSet('stable', 'experimental')]
+    [string] $Channel,
+    [scriptblock] $VerifiedReleaseFetcher,
     [switch] $AddToPath
 )
 $ErrorActionPreference = 'Stop'
@@ -53,6 +56,18 @@ function Assert-Hash([string] $Sha) {
     if ($Sha -cnotmatch '^[0-9a-f]{64}$') { throw 'Invalid stored SHA-256.' }
 }
 
+function Compare-KalkerVersion([string] $Left, [string] $Right) {
+    $pattern = '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-exp\.(0|[1-9][0-9]*))?$'
+    if ($Left -cnotmatch $pattern -or $Right -cnotmatch $pattern) { throw 'Invalid version.' }
+    $l = $Left.Split('-')
+    $r = $Right.Split('-')
+    $comparison = ([version]($l[0])).CompareTo([version]($r[0]))
+    if ($comparison -ne 0) { return $comparison }
+    if ($l.Count -ne $r.Count) { return ($r.Count - $l.Count) }
+    if ($l.Count -eq 1) { return 0 }
+    return ([long]($l[1].Substring(4))).CompareTo([long]($r[1].Substring(4)))
+}
+
 function Read-Revision([string] $Sha) {
     Assert-Hash $Sha
     $path = Join-Path $Revisions "$Sha.json"
@@ -61,7 +76,7 @@ function Read-Revision([string] $Sha) {
         throw 'The current executable is not a recorded managed revision; no file will be overwritten.'
     }
     $record = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
-    if ($record.sha256 -cne $Sha -or $record.version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+    if ($record.sha256 -cne $Sha -or $record.version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(-exp\.[0-9]+)?$') {
         throw 'Invalid revision record.'
     }
     return $record
@@ -171,25 +186,43 @@ if ($AddToPath -and [Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT)
     throw '-AddToPath is supported only on Windows.'
 }
 if ($AddToPath -and $Bin.Contains(';')) { throw 'Cannot put a directory containing a semicolon on PATH.' }
-if ($Action -in @('Install', 'Update')) {
+if ($Channel -and ($Action -ne 'Update' -or -not $VerifiedReleaseFetcher -or $Artifact -or $Version -or $ExpectedSha256)) {
+    throw 'Online updates require the trusted fetcher bundled in kalker.exe. Use kalker update --channel stable or experimental.'
+}
+if ($Action -in @('Install', 'Update') -and -not $Channel) {
     if (-not $Artifact -or -not $ExpectedSha256 -or -not $Version) {
         throw 'Pass -Artifact, -Version, and a trusted -ExpectedSha256.'
     }
     $Source = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Artifact)
     if ($Source.StartsWith('\\')) { throw 'Copy the artifact to a local directory before installing.' }
-    $numericVersion = [version] $Version
+    $null = Compare-KalkerVersion $Version $Version
     $expected = $ExpectedSha256.ToLowerInvariant()
     if ((Get-Sha $Source) -cne $expected) { throw 'Input SHA-256 did not match; nothing was installed.' }
 }
 if (-not $PSCmdlet.ShouldProcess($Root, "$Action Kalker")) { return }
 if ($Action -ne 'Install' -and -not [IO.File]::Exists($Active)) { throw 'No managed installation found. Use -Action Install first.' }
 $null = New-Item -ItemType Directory -Path $Root -Force
+$stage = $null
 $lock = [IO.File]::Open($LockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
 try {
     $old = ''
     if ([IO.File]::Exists($Active)) {
         $old = Get-Sha $Active
         $current = Read-Revision $old
+    }
+    if ($Channel) {
+        if (-not $old) { throw 'No managed active revision.' }
+        $stage = Join-Path $Root ('.download-' + [Guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $stage
+        $candidate = & $VerifiedReleaseFetcher $Channel $current.version $stage
+        if (-not $candidate) {
+            Write-Output "No newer $Channel build than $($current.version)."
+            return
+        }
+        $Source = $candidate.Artifact
+        $expected = $candidate.Sha
+        $Version = $candidate.Version
+        Assert-Hash $expected
     }
     if ($Action -eq 'Rollback') {
         $pointer = Join-Path $Revisions "$old.previous.json"
@@ -203,7 +236,7 @@ try {
         Write-Output "Kalker $Version is already active."
     } else {
         if ($Action -eq 'Install' -and $old) { throw 'A managed installation exists. Use -Action Update.' }
-        if ($Action -eq 'Update' -and (-not $old -or  $numericVersion -le [version] $current.version)) {
+        if ($Action -eq 'Update' -and (-not $old -or  (Compare-KalkerVersion $Version $current.version) -le 0)) {
             throw 'Update requires a newer version; use Rollback for the previous managed version.'
         }
         $null = New-Item -ItemType Directory -Path $Bin, $Revisions -Force
@@ -212,5 +245,7 @@ try {
     }
     if ($AddToPath) { Add-UserPath }
 } finally {
-    $lock.Dispose()
+    try {
+        if ($stage -and (Test-Path -LiteralPath $stage)) { Remove-Item -LiteralPath $stage -Force -Recurse }
+    } finally { $lock.Dispose() }
 }

@@ -8,3 +8,9 @@ test('web settings round-trip the common top-level CLI preferences',()=>{
     assert.throws(()=>importPreferences('base = 37'));
     assert.throws(()=>importPreferences('language = "en"\nlanguage = "ru"'));
 });
+test('portable angle mode handles Windows BOM and rejects duplicates',()=>{
+    assert.deepEqual(importPreferences(exportPreferences('ru',16,'deg')),{language:'ru',base:16,angleUnit:'deg'});
+    assert.deepEqual(importPreferences('\uFEFFangle_unit = "rad"\r\n'),{angleUnit:'rad'});
+    assert.throws(()=>importPreferences('angle_unit = "turn"'));
+    assert.throws(()=>importPreferences('angle_unit = "rad"\nangle_unit = "deg"'));
+});

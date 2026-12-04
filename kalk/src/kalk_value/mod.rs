@@ -1555,8 +1555,18 @@ fn additive_rhs(
         (Some(a), Some(b)) if a != b => right
             .convert_to_unit(context, a)
             .ok_or(KalkError::InvalidUnit),
+        (Some(a), None) if crate::dimensions::native_label(a) && nonzero_scalar(&right) => {
+            Err(KalkError::InvalidUnit)
+        }
+        (None, Some(b)) if crate::dimensions::native_label(b) && nonzero_scalar(left) => {
+            Err(KalkError::InvalidUnit)
+        }
         _ => Ok(right),
     }
+}
+
+fn nonzero_scalar(value: &KalkValue) -> bool {
+    matches!(value, KalkValue::Number(re, im, None) if *re != 0.0 || *im != 0.0)
 }
 
 // Unit declarations use atomic identifiers. Composite display units generated

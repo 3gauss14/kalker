@@ -40,6 +40,29 @@ pub fn evaluate(
     evaluate_detailed(parser, input, precision, base).map_err(|error| error.message)
 }
 
+thread_local! {
+    static AUTO_PRECISION: std::cell::Cell<Option<u32>> = const {std::cell::Cell::new(None)};
+}
+
+pub fn auto_precision(value: &str) -> Result<(), String> {
+    let digits = if value == "off" {
+        None
+    } else {
+        Some(
+            value
+                .parse::<u32>()
+                .ok()
+                .filter(|n| (1..=128).contains(n))
+                .ok_or(tr(
+                    "Automatic precision must be 1 through 128 digits or off.",
+                    "Укажи цель точности от 1 до 128 цифр или off.",
+                ))?,
+        )
+    };
+    AUTO_PRECISION.set(digits);
+    Ok(())
+}
+
 pub(crate) struct EvalFailure {
     pub code: &'static str,
     pub message: String,
@@ -52,7 +75,11 @@ pub(crate) fn evaluate_detailed(
     base: u8,
 ) -> Result<Option<CalculationResult>, EvalFailure> {
     let mut trial = parser.fork();
-    let mut result = parser::eval(&mut trial, input, precision).map_err(|error| EvalFailure {
+    let evaluated = match AUTO_PRECISION.get() {
+        Some(digits) => parser::eval_auto_precision(&mut trial, input, precision, digits),
+        None => parser::eval(&mut trial, input, precision),
+    };
+    let mut result = evaluated.map_err(|error| EvalFailure {
         code: error.code(),
         message: annotate(&trial, input, error),
     })?;
@@ -207,8 +234,17 @@ pub fn render(
                     ansi_term::Colour::Green.paint(exact),
                     ansi_term::Colour::Yellow.paint(approximate)
                 );
-            } else if rendered.starts_with('≈') {
+            } else if r.exact_form().is_some() || matches!(r.value(), KalkValue::Boolean(_)) {
+                println!("{}", ansi_term::Colour::Green.paint(rendered));
+            } else if r.is_approximation() && r.value().is_finite() {
                 println!("{}", ansi_term::Colour::Yellow.paint(rendered));
+            } else if std::env::var_os("KALKER_BADGES").as_deref()
+                != Some(std::ffi::OsStr::new("0"))
+            {
+                println!(
+                    "{} {rendered}",
+                    ansi_term::Colour::Fixed(245).paint(tr("[unclassified]", "[без оценки]"))
+                );
             } else {
                 println!("{rendered}");
             }

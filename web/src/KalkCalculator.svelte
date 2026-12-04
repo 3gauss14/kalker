@@ -6,6 +6,7 @@
     import { baseCommand, tokenize } from "./repl-input.mjs";
     import { normalizeLanguage, text } from "./language.mjs";
     import { exportPreferences, importPreferences } from "./shared-settings.mjs";
+    import { copyPayload } from "./math-copy.mjs";
     import { createEngineClient } from "./engine-client.mjs";
 
     const engine = createEngineClient(
@@ -23,7 +24,8 @@
     export let buttonpanel = false;
     export let numberrow = false;
 
-    type OutputLine = { text: string; kind: "input" | "result" | "error" | "help" };
+    type MathResult = { kind: "math"; value: string; exact?: string; status: "exact" | "approximate" | "unknown" };
+    type OutputLine = { status?: MathResult["status"]; text: string; kind: "input" | "result" | "error" | "help" };
     let outputLines: OutputLine[] = [];
     let history: string[] = [];
     let draft = "";
@@ -52,11 +54,24 @@
     let inputText = "";
     let currentBase = 10;
     let language = "en";
+    let angleUnit = "rad";
+    let theme = "system";
+    let copyFormat = "plain";
+    const choices = ["system","light","dark","mono"];
+    function saveAppearance() {
+        try {
+            localStorage.setItem("kalker.theme", theme);
+            localStorage.setItem("kalker.angle", angleUnit);
+        } catch { /* settings apply for the current session */ }
+    }
     const languageKey = "kalker.interfaceLanguage";
     const baseKey = "kalker.numberBase";
     onMount(() => {
         let saved: string | null = null;
         try {
+            const storedTheme = localStorage.getItem("kalker.theme");
+            if (storedTheme && choices.includes(storedTheme)) theme = storedTheme;
+            angleUnit = localStorage.getItem("kalker.angle") === "deg" ? "deg" : "rad";
             saved = localStorage.getItem(languageKey);
             const storedBase = Number(localStorage.getItem(baseKey));
             if (Number.isInteger(storedBase) && storedBase >= 2 && storedBase <= 36) currentBase=storedBase;
@@ -75,7 +90,7 @@
     function saveLanguage(event: Event) {
         chooseLanguage((event.currentTarget as HTMLSelectElement).value);
     }
-    let lastDisplay = "";
+    let lastDisplay: MathResult | undefined;
     let notice = "";
     let settingsFile: HTMLInputElement;
     let busy = false;
@@ -88,7 +103,7 @@
     async function copyResult() {
         if (!lastDisplay) return;
         try {
-            await navigator.clipboard.writeText(lastDisplay);
+            await navigator.clipboard.writeText(copyPayload(lastDisplay, copyFormat));
             notice = text(language, "Copied.", "Скопировано.");
         } catch {
             notice = text(language, "Clipboard unavailable. Select the result to copy it.", "Буфер обмена недоступен. Выдели результат и скопируй вручную.");
@@ -96,7 +111,7 @@
     }
 
     function downloadConfig() {
-        const url = URL.createObjectURL(new Blob([exportPreferences(language, currentBase)], { type: "text/plain;charset=utf-8" }));
+        const url = URL.createObjectURL(new Blob([exportPreferences(language, currentBase, angleUnit)], { type: "text/plain;charset=utf-8" }));
         const link = document.createElement("a");
         link.href = url;
         link.download = "kalker-config.toml";
@@ -112,7 +127,8 @@
             const stored = importPreferences(await file.text());
             if (stored.language) chooseLanguage(stored.language);
             if (stored.base !== undefined) chooseBase(stored.base);
-            notice = text(language, "Loaded shared language and base settings.", "Совместимые настройки языка и основания загружены.");
+            if (stored.angleUnit !== undefined) { angleUnit = stored.angleUnit; saveAppearance(); }
+            notice = text(language, "Loaded shared settings.", "Совместимые настройки загружены.");
         } catch {
             notice = text(language, "Invalid config: expected top-level language or base settings.", "Не удалось прочитать конфиг. Нужен язык или основание в начале файла.");
         } finally {
@@ -202,11 +218,12 @@
         } else {
             busy = true;
             try {
-                const response: string | undefined = await engine.evaluate(input, currentBase, language);
-                if (response !== undefined) {
-                    const isHelp = /^(?::?help)(?:\s|$)/u.test(command) || command === ":why";
-                    output = { text: response, kind: isHelp ? "help" : "result" };
-                    if (!isHelp) lastDisplay = response;
+                const response = await engine.evaluate(input, currentBase, language, angleUnit) as string | MathResult | undefined;
+                if (typeof response === "string") {
+                    output = {text: response, kind: "help"};
+                } else if (response?.kind === "math") {
+                    output = {text: response.value, status: response.status, kind: "result"};
+                    lastDisplay = response;
                 }
             } catch (error) {
                 output = { text: error instanceof Error ? error.message : String(error), kind: "error" };
@@ -275,7 +292,7 @@
 
 </script>
 
-<div class="calculator" lang={language}>
+<div class="calculator" lang={language} data-theme={theme}>
     <label class="language-switch">
         {text(language, "Language", "Язык")}
         <select bind:value={language} on:change={saveLanguage}>
@@ -284,6 +301,20 @@
         </select>
     </label>
     <div class="utility-bar">
+        <label>{text(language,"Theme","Тема")}
+            <select bind:value={theme} on:change={saveAppearance}>
+                <option value="system">{text(language,"System","Системная")}</option>
+                <option value="light">{text(language,"Light","Светлая")}</option>
+                <option value="dark">{text(language,"Dark","Тёмная")}</option>
+                <option value="mono">{text(language,"Monochrome","Монохромная")}</option>
+            </select>
+        </label>
+        <label>{text(language,"Angles","Углы")}
+            <select bind:value={angleUnit} on:change={saveAppearance}><option value="rad">rad</option><option value="deg">deg</option></select>
+        </label>
+        <label>{text(language,"Copy as","Копировать как")}
+            <select bind:value={copyFormat}><option value="plain">{text(language,"Plain text","Текст")}</option><option value="latex">LaTeX</option><option value="markdown">Markdown</option></select>
+        </label>
         <button type="button" disabled={!lastDisplay} on:click={copyResult}>{text(language, "Copy result", "Копировать результат")}</button>
         <button type="button" on:click={downloadConfig}>{text(language, "Export settings", "Экспорт настроек")}</button>
         <button type="button" on:click={() => settingsFile.click()}>{text(language, "Import settings", "Импорт настроек")}</button>
@@ -300,6 +331,9 @@
         <console-line><span>{text(language, "Type help for instructions.", "Введи help для справки.")}</span></console-line>
         {#each outputLines as line}
             <console-line byuser={line.kind === "input"}>
+                {#if line.status}
+                    <span class="result-badge">{line.status === "exact" ? text(language,"Exact","Точно") : line.status === "approximate" ? text(language,"Approximate","Приближённо") : text(language,"Exactness unknown","Точность неизвестна")}</span>
+                {/if}
                 {#if line.kind === "input"}
                     <span style="color: {promptcolor}">&gt;&gt; </span>
                 {/if}
@@ -364,6 +398,10 @@
 </div>
 
 <style lang="scss">
+    .calculator[data-theme="dark"] { background: #17191f; color: #f0f3f8; color-scheme: dark; }
+    .calculator[data-theme="light"] { background: #fff; color: #17191f; color-scheme: light; }
+    .calculator[data-theme="mono"] { filter: grayscale(1); }
+    .result-badge { border: 1px solid currentColor; border-radius: 0.3rem; padding: 0 0.25rem; margin-right: 0.4rem; font-size: 0.75em; }
     .calculator {
         display: flex;
         flex-direction: column;

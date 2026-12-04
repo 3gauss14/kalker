@@ -6,6 +6,8 @@ use std::fmt::Write;
 
 const FUNCTIONS: &str = include_str!("help/functions.en.tsv");
 const CATEGORIES: &str = include_str!("help/categories.en.tsv");
+const EXTRA_EXAMPLES: &str = include_str!("help/examples.tsv");
+const RUSSIAN_FORMS: &str = include_str!("help/russian-forms.tsv");
 
 struct Category {
     id: &'static str,
@@ -105,29 +107,52 @@ fn categories(locale: Locale) -> &'static [Category] {
     }
 }
 
+lazy_static::lazy_static! {
+    static ref EXAMPLES: std::collections::HashMap<&'static str, [&'static str; 2]> =
+        rows(EXTRA_EXAMPLES, 3).map(|row| (row[0], [row[1], row[2]])).collect();
+    static ref RU_LEMMAS: std::collections::HashMap<&'static str, &'static str> =
+        rows(RUSSIAN_FORMS, 2).flat_map(|row| {
+            let lemma = row[0];
+            std::iter::once(lemma).chain(row[1].split_whitespace())
+                .map(move |form| (form, lemma))
+        }).collect();
+}
+
 fn normalized(input: &str) -> String {
-    input.trim().to_lowercase()
+    input.trim().to_lowercase().replace('ё', "е")
+}
+
+fn russian_word(word: &str) -> bool {
+    word.chars().all(|c| matches!(c, 'а'..='я'))
 }
 
 fn ru_term(word: &str) -> &str {
-    match word {
-        "разбиения" | "разбиений" | "разбиение" | "разбиениями" => {
-            "разбиение"
-        }
-        "матрица" | "матрицы" | "матриц" | "матрицу" | "матрицей" => {
-            "матрица"
-        }
-        "уравнение" | "уравнения" | "уравнений" | "уравнению" => {
-            "уравнение"
-        }
-        "интеграл" | "интегралы" | "интегралов" | "интеграла" => {
-            "интеграл"
-        }
-        "делитель" | "делители" | "делителей" => "делитель",
-        "предел" | "пределы" | "пределов" => "предел",
-        "корень" | "корни" | "корней" | "корня" => "корень",
-        _ => word,
+    if let Some(lemma) = RU_LEMMAS.get(word) {
+        return lemma;
     }
+    if !russian_word(word) {
+        return word;
+    }
+    // A conservative stem for regular inflections: keep everything up to
+    // and including the first vowel, and at least three Cyrillic letters.
+    // The domain lexicon above covers irregular stems and ambiguous endings.
+    let first_vowel_end = word
+        .char_indices()
+        .find(|&(_, c)| "аеиоуыэюя".contains(c))
+        .map_or(word.len(), |(offset, c)| offset + c.len_utf8());
+    const ENDINGS: &[&str] = &[
+        "иями", "ьями", "ыми", "ими", "ого", "его", "ому", "ему", "ами", "ями", "иях", "ием",
+        "иям", "ием", "ами", "мя", "ыми", "ой", "ей", "ый", "ий", "ые", "ие", "ую", "юю", "ая",
+        "яя", "ое", "ее", "ых", "их", "ым", "им", "ом", "ем", "ам", "ям", "ах", "ях", "ов", "ев",
+        "ию", "ья", "ью", "ия", "а", "я", "ы", "и", "о", "е", "у", "ю", "ь",
+    ];
+    ENDINGS
+        .iter()
+        .find_map(|ending| {
+            word.strip_suffix(ending)
+                .filter(|stem| stem.len() >= first_vowel_end && stem.chars().count() >= 3)
+        })
+        .unwrap_or(word)
 }
 
 fn words(input: &str) -> impl Iterator<Item = &str> {
@@ -157,7 +182,7 @@ fn category_match(query: &str, locale: Locale) -> Option<&'static Category> {
         let title = normalized(category.title);
         query == category.id
             || query == title
-            || (locale == Locale::Russian && query == "матрицы" && category.id == "matrix")
+            || (locale == Locale::Russian && ru_term(query) == "матрица" && category.id == "matrix")
             || (query.len() >= 4
                 && (title
                     .strip_prefix(query)
@@ -270,7 +295,28 @@ fn search_for(query: &str, locale: Locale) -> Vec<&'static Entry> {
         .filter(|word| {
             !matches!(
                 *word,
-                "the" | "a" | "an" | "to" | "for" | "of" | "how" | "как" | "для" | "и" | "по"
+                "the"
+                    | "a"
+                    | "an"
+                    | "to"
+                    | "for"
+                    | "of"
+                    | "how"
+                    | "как"
+                    | "для"
+                    | "и"
+                    | "по"
+                    | "в"
+                    | "из"
+                    | "от"
+                    | "к"
+                    | "с"
+                    | "со"
+                    | "на"
+                    | "у"
+                    | "о"
+                    | "об"
+                    | "при"
             )
         })
         .take(16)
@@ -280,7 +326,10 @@ fn search_for(query: &str, locale: Locale) -> Vec<&'static Entry> {
     }
 
     fn match_score(field: &str, query: &str) -> usize {
-        if words(field).any(|word| word == query || ru_term(word) == ru_term(query)) {
+        if words(field).any(|word| {
+            word == query
+                || russian_word(word) && russian_word(query) && ru_term(word) == ru_term(query)
+        }) {
             2
         } else if query.chars().count() >= 3 && words(field).any(|word| word.starts_with(query)) {
             1
@@ -347,7 +396,7 @@ pub fn completion_candidates(prefix: &str) -> Vec<&'static str> {
             .into_iter()
             .chain(CATEGORY_LIST.iter().map(|category| category.id))
             .chain(
-                ["all", "commands", "search", "plot", "plotc"]
+                ["all", "commands", "search", "examples", "plot", "plotc"]
                     .iter()
                     .copied(),
             ),
@@ -447,29 +496,49 @@ pub fn render_for(query: &str, locale: Locale) -> String {
         });
     if let Some(topic) = query
         .strip_prefix("examples ")
+        .or_else(|| query.strip_prefix("--examples "))
         .or_else(|| query.strip_suffix(" --examples"))
     {
-        let topic = topic.trim();
-        if let Some(e) = entries(locale)
+        let topic = topic.trim().strip_suffix("()").unwrap_or(topic.trim());
+        if let Some(entry) = entries(locale)
             .iter()
-            .find(|e| e.names().any(|name| normalized(name) == topic))
+            .find(|entry| entry.names().any(|name| normalized(name) == topic))
         {
-            let category = categories(locale)
-                .iter()
-                .find(|category| category.id == e.category);
-            let mut shown = entry_text(e, locale);
-            if let Some(category) = category {
-                if category.example != e.example {
-                    let _ = write!(
-                        shown,
-                        "\n{} {}",
-                        locale.text("From this category:", "Из этого раздела:"),
-                        category.example
-                    );
-                }
+            let mut shown = entry_text(entry, locale);
+            if let Some([focused, applied]) = EXAMPLES.get(entry.name) {
+                let _ = write!(
+                    shown,
+                    "\n{} {}\n{} {}",
+                    locale.text("Variant:", "Вариант:"),
+                    focused,
+                    locale.text("Application:", "Применение:"),
+                    applied,
+                );
             }
             return shown;
         }
+        let mut shown = locale
+            .text(
+                "Unknown function for examples.",
+                "Неизвестная функция для примеров.",
+            )
+            .to_owned();
+        if let Some(name) = suggest(topic) {
+            let _ = write!(
+                shown,
+                "\n{} {name}?",
+                locale.text("Did you mean", "Возможно, имелось в виду")
+            );
+        }
+        return shown;
+    }
+    if matches!(query, "examples" | "--examples") {
+        return locale
+            .text(
+                "Use help --examples FUNCTION, e.g. help --examples linsolve.",
+                "Введи help --examples ФУНКЦИЯ, например help --examples linsolve.",
+            )
+            .into();
     }
     let explicit_function = query.ends_with("()");
     let query = query.strip_suffix("()").unwrap_or(query);
@@ -716,6 +785,65 @@ mod tests {
                 "{}: {} returned no value",
                 category.id,
                 category.example
+            );
+        }
+    }
+
+    #[test]
+    fn function_specific_variants_and_applications_run() {
+        for entry in ENTRIES.iter() {
+            let [focused, applied] = EXAMPLES
+                .get(entry.name)
+                .copied()
+                .unwrap_or_else(|| panic!("missing examples for {}", entry.name));
+            assert_ne!(focused, applied);
+            assert_ne!(entry.example, focused);
+            assert_ne!(entry.example, applied);
+            let name = format!("{}(", entry.name);
+            for input in [focused, applied] {
+                assert!(input.contains(&name), "missing {} in {}", name, input);
+                #[cfg(not(feature = "rug"))]
+                if entry.name == "verify_precision" {
+                    assert!(evaluate(input).is_err());
+                    continue;
+                }
+                let result = evaluate(input)
+                    .unwrap_or_else(|error| panic!("{}: {}: {}", entry.name, input, error));
+                assert!(result.is_some(), "{} returned no value", input);
+            }
+        }
+        assert!(render("linsolve --examples").contains("Application: linresidual"));
+        assert!(render("--examples gcd").contains("Variant: gcd(36,60)"));
+        assert!(render_for("examples zeta", Locale::Russian).contains("Применение: zeta(4)"));
+    }
+
+    #[test]
+    fn russian_help_accepts_regular_and_irregular_word_forms() {
+        for forms in [
+            &["разбиение", "разбиения", "разбиений", "разбиениями"][..],
+            &["корень", "корнями", "корней"][..],
+            &["производная", "производными", "производной"][..],
+            &["стандартное", "стандартным", "стандартного"][..],
+            &["свертка", "свёрток", "свёртками"][..],
+            &["частота", "частотами", "частотах"][..],
+        ] {
+            let left = normalized(forms[0]);
+            for form in &forms[1..] {
+                let right = normalized(form);
+                assert_eq!(ru_term(&left), ru_term(&right), "{}", form);
+            }
+        }
+        for (query, expected) in [
+            ("разбиениями числа", "partition"),
+            ("свёртками сигналов", "convolve"),
+            ("решить систему линейных уравнений", "linsolve"),
+            ("стандартного отклонения", "stdev"),
+        ] {
+            let results = search_for(query, Locale::Russian);
+            assert!(
+                results.iter().take(8).any(|entry| entry.name == expected),
+                "{}",
+                query
             );
         }
     }

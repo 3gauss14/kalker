@@ -108,6 +108,11 @@ impl<'a> Context<'a> {
             self.trace = None;
 
             let plan = plans.get(i).and_then(Option::as_ref);
+            let interval = if let (Stmt::Expr(_), Some(plan)) = (stmt, plan) {
+                plan.evaluate_interval(self.symbol_table)?
+            } else {
+                None
+            };
             let rational = if let (Stmt::Expr(_), Some(plan)) = (stmt, plan) {
                 plan.evaluate(self.symbol_table)?
             } else {
@@ -122,7 +127,9 @@ impl<'a> Context<'a> {
             } else {
                 None
             };
-            let num = if let Some(truth) = passed_exact {
+            let num = if let Some(range) = &interval {
+                eval_expr_stmt(self, &Expr::Preevaluated(range.to_value()?))?
+            } else if let Some(truth) = passed_exact {
                 KalkValue::Boolean(truth)
             } else if let Some(value) = rational
                 .as_ref()
@@ -147,6 +154,13 @@ impl<'a> Context<'a> {
                 self.symbol_table.set_exact_var(
                     "ans",
                     std::sync::Arc::new(crate::exact::ExactExpr::Value(q.clone())),
+                );
+            }
+
+            if let Some(interval) = interval {
+                self.symbol_table.set_exact_var(
+                    "ans",
+                    std::sync::Arc::new(crate::exact::ExactExpr::FrozenRange(interval)),
                 );
             }
 
@@ -406,6 +420,13 @@ fn eval_unit_expr(
     identifier: &str,
     expr: &Expr,
 ) -> Result<KalkValue, KalkError> {
+    if crate::dimensions::tagged(identifier) {
+        #[cfg(feature = "rug")]
+        let precision = context.precision;
+        #[cfg(not(feature = "rug"))]
+        let precision = 53;
+        return crate::dimensions::attach(eval_expr(context, expr, None)?, identifier, precision);
+    }
     let angle_unit = &context.angle_unit.clone();
     if (identifier == "rad" || identifier == "deg") && angle_unit != identifier {
         return convert_unit(
@@ -431,6 +452,9 @@ pub fn convert_unit(
         return Err(KalkError::InvalidUnit);
     };
 
+    if crate::dimensions::tagged(to_unit) {
+        return crate::dimensions::convert(eval_expr(context, expr, None)?, from_unit, to_unit);
+    }
     if let Some(Stmt::UnitDecl(_, _, unit_def)) =
         context.symbol_table.get_unit(to_unit, from_unit).cloned()
     {
@@ -513,7 +537,7 @@ fn eval_group_expr(
 
 // Numerical agreement at a higher working precision is a diagnostic only.
 fn verify_precision(context: &mut Context, expressions: &[Expr]) -> Result<KalkValue, KalkError> {
-    if expressions.len() != 1 {
+    if expressions.is_empty() || expressions.len() > 3 {
         return Err(KalkError::IncorrectAmountOfArguments(
             1,
             "verify_precision".into(),
@@ -529,12 +553,32 @@ fn verify_precision(context: &mut Context, expressions: &[Expr]) -> Result<KalkV
     }
     #[cfg(feature = "rug")]
     {
+        use KalkValue::Number;
+        let error = |s: &str| KalkError::EvaluationError(s.into());
         if context.precision >= 16_384 {
-            return Err(KalkError::EvaluationError(
-                "Precision comparison requires working precision below 16384 bits".into(),
+            return Err(error(
+                "Precision comparison requires working precision below 16384 bits",
             ));
         }
-        let high = context.precision.saturating_mul(2).min(16_384);
+        let uint = |ctx: &mut Context, at: usize, default: u32, max: u32| {
+            let Some(expr) = expressions.get(at) else {
+                return Ok(default);
+            };
+            let v = eval_expr(ctx, expr, None)?;
+            let n = v.to_float();
+            if !matches!(&v, Number(_, _, None))
+                || v.has_imaginary()
+                || !n.is_finite()
+                || n < 1.
+                || n > max as f64
+                || n.clone().fract() != 0.
+            {
+                return Err(error("Precision options must be positive bounded integers"));
+            }
+            Ok(n.to_f64() as u32)
+        };
+        let digits = uint(context, 1, 16, 128)?;
+        let attempts = uint(context, 2, 6, 12)?;
         let sample = |precision| {
             let mut symbols = context.symbol_table.clone();
             let mut child = Context::new(&mut symbols, &context.angle_unit, precision, {
@@ -557,28 +601,56 @@ fn verify_precision(context: &mut Context, expressions: &[Expr]) -> Result<KalkV
             eval_expr(&mut child, &expressions[0], None)
         };
         let first = sample(context.precision)?;
-        let second = sample(high)?;
-        use KalkValue::Number;
-        let (Number(a, b, u), Number(c, d, v)) = (&first, &second) else {
-            return Err(KalkError::EvaluationError(
-                "Precision comparison requires a scalar result".into(),
-            ));
-        };
-        if u != v || !first.is_finite() || !second.is_finite() {
-            return Err(KalkError::EvaluationError(
-                "Precision comparison requires finite results with matching units".into(),
-            ));
+        let mut previous = first.clone();
+        let mut bits = context.precision;
+        let mut hops = 0;
+        let mut last_distance = None;
+        let mut stable = false;
+        for _ in 0..attempts {
+            if bits >= 16384 {
+                break;
+            }
+            bits = bits.saturating_mul(2).min(16_384);
+            let current = sample(bits)?;
+            let (Number(a, b, u), Number(c, d, v)) = (&previous, &current) else {
+                return Err(error("Precision comparison requires a scalar result"));
+            };
+            if u != v || !previous.is_finite() || !current.is_finite() {
+                return Err(error(
+                    "Precision comparison requires finite results with matching units",
+                ));
+            }
+            let delta = (c.clone() - a).hypot(&(d.clone() - b));
+            let scale = c.clone().hypot(d).max(&a.clone().hypot(b)).clone();
+            let threshold = scale * 10f64.powi(-(digits as i32));
+            stable = bits >= digits.saturating_mul(4) && delta <= threshold;
+            last_distance = Some(Number(delta, crate::float!(0), u.clone()));
+            previous = current;
+            hops += 1;
+            if stable {
+                break;
+            }
         }
-        let distance = Number(
-            (c.clone() - a).hypot(&(d.clone() - b)),
-            crate::float!(0),
-            u.clone(),
-        );
+        let stopping = if stable {
+            "successive values agree at the requested relative scale"
+        } else {
+            "precision or attempt budget exhausted without stability"
+        };
+        let why = if stable {
+            "соседние результаты согласуются в заданном относительном масштабе"
+        } else {
+            "достигнут лимит точности или числа повторов без стабилизации"
+        };
+        context.trace=Some((
+            format!("Precision verification: {hops} reruns, {bits} bits; {stopping}. Agreement is not a certified error bound."),
+            format!("Сравнение точности: повторов {hops}, {bits} бит; {why}. Совпадение не доказывает границу ошибки.")
+        ));
+        let difference = last_distance.ok_or_else(|| error("Precision comparison did not run"))?;
         Ok(KalkValue::Vector(vec![
             first,
-            second,
-            distance,
-            KalkValue::from(high as i64),
+            previous,
+            difference,
+            KalkValue::from(bits as i64),
         ]))
     }
 }
@@ -599,7 +671,30 @@ pub(crate) fn eval_fn_call_expr(
 
     if numerical::extensions::supports(&identifier.full_name) {
         context.is_approximation = true;
-        return numerical::extensions::call(context, &identifier.full_name, expressions);
+        let name = identifier.full_name.as_str();
+        let value = numerical::extensions::call(context, name, expressions)?;
+        if let KalkValue::Vector(fields) = &value {
+            let raw = |idx: usize| {
+                fields
+                    .get(idx)
+                    .map(KalkValue::to_string_big)
+                    .unwrap_or_default()
+            };
+            if name == "ode_info" && fields.len() == 5 {
+                let (err, eval, accepted, rejected) = (raw(1), raw(2), raw(3), raw(4));
+                context.trace=Some((
+                    format!("Adaptive Runge–Kutta: RHS evaluations {eval}, accepted steps {accepted}, rejected steps {rejected}; estimated accumulated local error {err}. Target endpoint reached."),
+                    format!("Адаптивный метод Рунге — Кутты: вычислений правой части {eval}, принятых шагов {accepted}, отклонённых {rejected}; оценка суммарной локальной ошибки {err}. Конечная точка достигнута.")
+                ));
+            } else if name == "integrate_info" && fields.len() == 4 {
+                let (err, eval) = (raw(1), raw(2));
+                context.trace=Some((
+                    format!("Adaptive quadrature: {eval} evaluations; estimated absolute error {err}. Stopped at the numerical tolerance."),
+                    format!("Адаптивная квадратура: вычислений {eval}; оценка абсолютной ошибки {err}. Остановка по численному допуску.")
+                ));
+            }
+        }
+        return Ok(value);
     }
 
     if let Some(builtin) = prelude::everyday::lookup(&identifier.full_name) {

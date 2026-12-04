@@ -104,6 +104,14 @@ pub(crate) enum ExactExpr {
     Boolean(bool),
     Logic(Box<ExactExpr>, TokenKind, Box<ExactExpr>),
     Not(Box<ExactExpr>),
+    Vector(Vec<ExactExpr>),
+    Matrix(Vec<Vec<ExactExpr>>),
+    MatrixIndex(Box<ExactExpr>, Box<ExactExpr>, Box<ExactExpr>),
+    Index(Box<ExactExpr>, Box<ExactExpr>),
+    ExactCall(String, Box<ExactExpr>),
+    Conditional(Vec<(ExactExpr, ExactExpr)>),
+    Range(Box<ExactExpr>, Box<ExactExpr>, bool),
+    FrozenRange(crate::intervals::Interval),
 }
 
 fn parse<'a>(
@@ -165,6 +173,62 @@ fn parse<'a>(
             op.clone(),
             Box::new(parse(rhs, literals, fuel)?),
         ),
+        Expr::Vector(values) => ExactExpr::Vector(
+            values
+                .iter()
+                .map(|value| parse(value, literals, fuel))
+                .collect::<Option<_>>()?,
+        ),
+        Expr::Matrix(rows) => ExactExpr::Matrix(
+            rows.iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|value| parse(value, literals, fuel))
+                        .collect()
+                })
+                .collect::<Option<_>>()?,
+        ),
+        Expr::Indexer(value, keys) if keys.len() == 2 => ExactExpr::MatrixIndex(
+            Box::new(parse(value, literals, fuel)?),
+            Box::new(parse(&keys[0], literals, fuel)?),
+            Box::new(parse(&keys[1], literals, fuel)?),
+        ),
+        Expr::Indexer(value, keys) if keys.len() == 1 => ExactExpr::Index(
+            Box::new(parse(value, literals, fuel)?),
+            Box::new(parse(&keys[0], literals, fuel)?),
+        ),
+        Expr::Piecewise(pieces) => ExactExpr::Conditional(
+            pieces
+                .iter()
+                .map(|piece| {
+                    Some((
+                        parse(&piece.expr, literals, fuel)?,
+                        parse(&piece.condition, literals, fuel)?,
+                    ))
+                })
+                .collect::<Option<_>>()?,
+        ),
+        Expr::FnCall(id, args)
+            if args.len() == 1
+                && id.prime_count == 0
+                && matches!(id.full_name.as_str(), "abs" | "floor" | "ceil" | "sqrt") =>
+        {
+            ExactExpr::ExactCall(
+                id.full_name.clone(),
+                Box::new(parse(&args[0], literals, fuel)?),
+            )
+        }
+        Expr::FnCall(id, args)
+            if args.len() == 2
+                && id.prime_count == 0
+                && matches!(id.full_name.as_str(), "interval" | "uncertainty") =>
+        {
+            ExactExpr::Range(
+                Box::new(parse(&args[0], literals, fuel)?),
+                Box::new(parse(&args[1], literals, fuel)?),
+                id.full_name == "uncertainty",
+            )
+        }
         Expr::FnCall(id, args) if id.full_name == "assert" && args.len() == 1 => {
             ExactExpr::Assert(Box::new(parse(&args[0], literals, fuel)?))
         }
@@ -201,6 +265,29 @@ impl ExactExpr {
         &self,
         symbols: &crate::symbol_table::SymbolTable,
     ) -> Result<Option<bool>, crate::errors::KalkError> {
+        if let Self::Compare(left, op, right) = self {
+            let a = left.evaluate_interval(symbols)?;
+            let b = right.evaluate_interval(symbols)?;
+            if a.is_some() || b.is_some() {
+                let into_range = |range: Option<crate::intervals::Interval>, expr: &ExactExpr| {
+                    if range.is_some() {
+                        return Ok(range);
+                    }
+                    Ok(expr
+                        .evaluate(symbols)?
+                        .map(crate::intervals::Interval::point))
+                };
+                if let (Some(a), Some(b)) = (into_range(a, left)?, into_range(b, right)?) {
+                    return match op {
+                        TokenKind::Equals => Ok(Some(a == b)),
+                        TokenKind::NotEquals => Ok(Some(a != b)),
+                        _ => Err(crate::errors::KalkError::EvaluationError(
+                            "Intervals have no total ordering".into(),
+                        )),
+                    };
+                }
+            }
+        }
         let mut fuel = MAX_NODES;
         let mut violation = None;
         let result = self.truth(symbols, &mut fuel, &mut violation);
@@ -208,6 +295,106 @@ impl ExactExpr {
             return Err(crate::errors::KalkError::EvaluationError(message.into()));
         }
         Ok(result)
+    }
+
+    pub(crate) fn evaluate_interval(
+        &self,
+        symbols: &crate::symbol_table::SymbolTable,
+    ) -> Result<Option<crate::intervals::Interval>, crate::errors::KalkError> {
+        let mut fuel = MAX_NODES;
+        self.interval_visit(symbols, &mut fuel)
+    }
+
+    fn interval_visit(
+        &self,
+        syms: &crate::symbol_table::SymbolTable,
+        fuel: &mut usize,
+    ) -> Result<Option<crate::intervals::Interval>, crate::errors::KalkError> {
+        use crate::intervals::Interval;
+        let Some(remaining) = fuel.checked_sub(1) else {
+            return Ok(None);
+        };
+        *fuel = remaining;
+        let point = |expr: &ExactExpr, fuel: &mut usize| {
+            let mut violation = None;
+            let ans = expr.visit(syms, fuel, &mut violation);
+            match violation {
+                Some(e) => Err(crate::errors::KalkError::EvaluationError(e.into())),
+                None => Ok(ans),
+            }
+        };
+        Ok(match self {
+            Self::FrozenRange(range) => Some(range.clone()),
+            Self::Var(id) => match syms.get_exact_var(id) {
+                Some(expr) => expr.interval_visit(syms, fuel)?,
+                None => None,
+            },
+            Self::Range(a, b, radius) => match (point(a, fuel)?, point(b, fuel)?) {
+                (Some(a), Some(b)) if *radius => Some(Interval::radius(a, b)?),
+                (Some(a), Some(b)) => Some(Interval::new(a, b)?),
+                _ => None,
+            },
+            Self::Unary(TokenKind::Minus, inner) => {
+                inner.interval_visit(syms, fuel)?.map(Interval::negate)
+            }
+            Self::Unary(TokenKind::Percent, inner) => inner
+                .interval_visit(syms, fuel)?
+                .map(|range| {
+                    range.binary(
+                        &TokenKind::Slash,
+                        Interval::point(BigRational::from_integer(100.into())),
+                    )
+                })
+                .transpose()?,
+            Self::RelativePercent(lhs, op, rhs) => {
+                match (lhs.interval_visit(syms, fuel)?, point(rhs, fuel)?) {
+                    (Some(range), Some(pct)) => {
+                        let scale = if *op == TokenKind::Plus {
+                            BigRational::one() + pct
+                        } else {
+                            BigRational::one() - pct
+                        };
+                        Some(range.binary(&TokenKind::Star, Interval::point(scale))?)
+                    }
+                    _ => None,
+                }
+            }
+            Self::Binary(a, op, b) => {
+                match (a.interval_visit(syms, fuel)?, b.interval_visit(syms, fuel)?) {
+                    (Some(a), Some(b)) => Some(a.binary(op, b)?),
+                    (Some(a), None) => Some(a.binary(op, interval_point(point(b, fuel)?)?)?),
+                    (None, Some(b)) => Some(interval_point(point(a, fuel)?)?.binary(op, b)?),
+                    (None, None) => None,
+                }
+            }
+            _ => None,
+        })
+    }
+
+    fn list<'a>(
+        &'a self,
+        symbols: &'a crate::symbol_table::SymbolTable,
+        fuel: &mut usize,
+    ) -> Option<&'a [ExactExpr]> {
+        *fuel = fuel.checked_sub(1)?;
+        match self {
+            Self::Vector(items) => Some(items),
+            Self::Var(id) => symbols.get_exact_var(id)?.list(symbols, fuel),
+            _ => None,
+        }
+    }
+
+    fn matrix<'a>(
+        &'a self,
+        symbols: &'a crate::symbol_table::SymbolTable,
+        fuel: &mut usize,
+    ) -> Option<&'a [Vec<ExactExpr>]> {
+        *fuel = fuel.checked_sub(1)?;
+        match self {
+            Self::Matrix(rows) => Some(rows),
+            Self::Var(id) => symbols.get_exact_var(id)?.matrix(symbols, fuel),
+            _ => None,
+        }
     }
 
     fn truth(
@@ -273,6 +460,60 @@ impl ExactExpr {
                     lhs - change
                 }
             }
+            Self::MatrixIndex(matrix, row, col) => {
+                let row = index_value(row.visit(symbols, fuel, violation)?)?;
+                let col = index_value(col.visit(symbols, fuel, violation)?)?;
+                let mut selected = None;
+                for (i, values) in matrix.matrix(symbols, fuel)?.iter().enumerate() {
+                    for (j, element) in values.iter().enumerate() {
+                        let evaluated = element.visit(symbols, fuel, violation)?;
+                        if (i, j) == (row, col) {
+                            selected = Some(evaluated);
+                        }
+                    }
+                }
+                selected?
+            }
+            Self::Index(array, index) => {
+                let index = index_value(index.visit(symbols, fuel, violation)?)?;
+                let values = array.list(symbols, fuel)?;
+                let mut selected = None;
+                for (i, element) in values.iter().enumerate() {
+                    let evaluated = element.visit(symbols, fuel, violation)?;
+                    if i == index {
+                        selected = Some(evaluated);
+                    }
+                }
+                selected?
+            }
+            Self::Conditional(pieces) => {
+                for (value, condition) in pieces {
+                    if condition.truth(symbols, fuel, violation)? {
+                        return value.visit(symbols, fuel, violation);
+                    }
+                }
+                return None;
+            }
+            Self::ExactCall(name, expr) => {
+                let value = expr.visit(symbols, fuel, violation)?;
+                match name.as_str() {
+                    "abs" => value.abs(),
+                    "floor" => value.floor(),
+                    "ceil" => value.ceil(),
+                    "sqrt" if !value.is_negative() => {
+                        let n = value.numer().sqrt();
+                        let d = value.denom().sqrt();
+                        if &n * &n != *value.numer() || &d * &d != *value.denom() {
+                            return None;
+                        }
+                        BigRational::new(n, d)
+                    }
+                    _ => return None,
+                }
+            }
+            Self::Range(..) | Self::FrozenRange(_) | Self::Vector(_) | Self::Matrix(_) => {
+                return None
+            }
             Self::Compare(..)
             | Self::Assert(_)
             | Self::Boolean(_)
@@ -318,6 +559,23 @@ impl ExactExpr {
         };
         bounded(result)
     }
+}
+
+fn index_value(q: BigRational) -> Option<usize> {
+    if !q.is_integer() {
+        return None;
+    }
+    q.numer().to_usize()?.checked_sub(1)
+}
+
+fn interval_point(
+    q: Option<BigRational>,
+) -> Result<crate::intervals::Interval, crate::errors::KalkError> {
+    q.map(crate::intervals::Interval::point).ok_or_else(|| {
+        crate::errors::KalkError::EvaluationError(
+            "Interval arithmetic requires a proven rational scalar or a typed interval".into(),
+        )
+    })
 }
 
 pub(crate) fn numeric_value(q: &BigRational, _precision: u32) -> Option<KalkValue> {

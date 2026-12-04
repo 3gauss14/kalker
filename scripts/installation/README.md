@@ -23,7 +23,7 @@ attestations are not Windows Authenticode signatures: Windows may still display
 a publisher warning. Never disable a platform security control to run a download.
 No publisher certificate is configured in this repository.
 
-## Windows without Cargo or MSYS2
+## Windows x64 without Cargo or MSYS2
 
 - **Portable**: verify/extract `kalker-windows-portable.zip` in a directory you can
   write to. Run `kalker.exe` from there. The included `kalker.portable` marker sends
@@ -46,15 +46,41 @@ kalker update .\new-kalker.exe <new-X.Y.Z> <trusted-sha256>
 kalker rollback
 ```
 
-The version parameter records the artifact's numeric version. The updater
-accepts stable numeric versions; use a separate portable directory for
-experimental builds instead of replacing a stable managed install.
-Update and rollback copy or switch verified local files, leaving config and
-history intact. The CLI starts the bundled updater after it exits; its
-request message is not a success confirmation. Close other Kalker instances
-before replacing the active executable. To wait for a synchronous result use
-`kalker-install.ps1 -Action Update` or `-Action Rollback` directly. Check
-`kalker-install.ps1 -Action Doctor` for current managed bytes and version.
+### Updates and rollback
+
+For a managed Windows installation, install a current official GitHub CLI
+and authenticate for github.com. Then explicitly run:
+
+```powershell
+kalker update
+kalker update --channel stable
+kalker update --channel experimental
+kalker rollback
+```
+
+Bare update follows the running build's channel (development builds default to
+stable). The updater only queries published GitHub releases in
+`3gauss14/kalker` and finds the greatest matching version among the latest 100
+entries. It will not downgrade implicitly; switching from a newer experimental
+build to an older stable build requires a separately verified installation.
+The checked files are downloaded into a temporary staging directory, never
+executed there, and deleted when the updater finishes. Both the binary and
+`SHA256SUMS` must have a valid GitHub build attestation from this repository's
+release workflow, tied to the selected tag and its Git commit on GitHub-hosted
+runners. The binary must also match the signed manifest. If the requirements
+are not met, the installed executable is not replaced.
+See [GitHub CLI attestation verification](https://cli.github.com/manual/gh_attestation_verify).
+
+The explicit offline form remains available:
+`kalker update .\new-kalker.exe <new-version> <trusted-sha256>`. It uses
+the expected hash you provide, so verify your source before running it.
+Offline versions use `X.Y.Z` or `X.Y.Z-exp.N` without a leading v. Updates
+and rollback leave config and history intact. Close other Kalker instances
+before replacing the active executable. The CLI starts the bundled updater
+after it exits; its request message does not confirm success. Use
+`kalker-install.ps1 -Action Update` with verified local files, or
+`-Action Rollback`, for synchronous operation. Run
+`kalker-install.ps1 -Action Doctor` to see the active revision and hash.
 
 ## Package managers
 

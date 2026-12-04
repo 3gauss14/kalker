@@ -39,9 +39,19 @@ try {
     assert.equal(Number(evaluation.stdout.trim()), 57);
     assert.match(run(["doctor"], {KALKER_PORTABLE:"0"}).stdout, /Portable: no/);
     assert.match(run(["--portable", "doctor"], {KALKER_PORTABLE:"0"}).stdout, /Portable: yes/);
-    const noUpdateArgs = run(["update"]);
-    assert.notEqual(noUpdateArgs.status, 0);
-    assert.match(noUpdateArgs.stderr, /trusted-sha256/);
+    const malformedUpdate = run(["update", "invalid"]);
+    assert.notEqual(malformedUpdate.status, 0);
+    assert.match(malformedUpdate.stderr, /trusted-sha256/);
+    const invalidChannel = run(["update", "--channel", "unknown"]);
+    assert.notEqual(invalidChannel.status, 0);
+    assert.match(invalidChannel.stderr, /stable or --channel experimental/);
+    // The test only runs a loose copy, never a managed installation or the
+    // real network fetcher.
+    for (const command of [["update"], ["update", "--channel", "experimental"], ["rollback"]]) {
+        const unmanaged = run(command);
+        assert.notEqual(unmanaged.status, 0);
+        assert.match(unmanaged.stderr, /not a (Windows )?managed installation/i);
+    }
 } finally {
     await rm(temp, { recursive: true, force: true });
 }

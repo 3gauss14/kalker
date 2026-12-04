@@ -317,3 +317,14 @@ to build local WASM and the frontend from the same checkout.
 
 Follow the [Android build instructions](mobile/README.md). The mobile build
 uses this checkout's web bundle rather than the upstream npm package.
+
+### More Toolkit workflows
+
+```text
+kalker symbolic diff "sin(x^2)" x
+kalker tutor matrix 42
+kalker --answer-check "[1/3,1/2]" "[2/6,2/4]"
+```
+
+See [the remaining rollout checks](docs/roadmap.md) before treating a
+prepared installation or release path as a published binary.

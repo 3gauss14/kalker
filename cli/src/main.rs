@@ -3,6 +3,7 @@ mod config;
 mod distribution;
 mod easter_eggs;
 mod history;
+mod tutorial;
 use kalk::help;
 mod interrupt;
 mod language;
@@ -64,6 +65,21 @@ fn main() {
         distribution::print_doctor();
         return;
     }
+    if let Some(help_index) = args
+        .iter()
+        .skip(1)
+        .position(|a| a == "help" || a == ":help")
+    {
+        for value in args.iter_mut().skip(help_index + 2) {
+            if value == "--examples" {
+                *value = "examples".into();
+            }
+        }
+    }
+    if args.get(1).map(String::as_str) == Some("--editor-check") {
+        batch::editor_check().unwrap_or_else(|e| fail(&e));
+        return;
+    }
     let startup = StartupConfig::load(&args).unwrap_or_else(|e| fail(&e));
     STARTUP.with(|state| state.replace(Some(startup)));
     let app = App::new("kalker")
@@ -83,6 +99,7 @@ fn main() {
         .flag(Flag::new("check", FlagType::String).description(tr("Check a .kalker script without evaluating it", "Проверить синтаксис файла .kalker без выполнения")))
         .flag(Flag::new("import-csv", FlagType::String).description(tr("Read a numeric CSV file as a Kalker matrix", "Прочитать числовой CSV как матрицу Kalker")))
         .flag(Flag::new("export-csv", FlagType::String).description(tr("Evaluate a matrix expression and print CSV", "Вычислить матричное выражение и вывести CSV")))
+        .flag(Flag::new("auto-precision", FlagType::String).description(tr("Rerun approximate scalar results to a target digit count or off", "Повторять неточные скалярные вычисления до цели в цифрах или off")))
         .flag(Flag::new("display-digits", FlagType::String).description(tr("Set displayed significant digits, or auto (pretty output)", "Число значащих цифр при выводе или auto (обычный вывод)")))
         .flag(Flag::new("base", FlagType::Int).description(tr("Also display results in this number base", "Также выводить результаты в этой системе счисления")))
         .flag(Flag::new("format", FlagType::String).description(tr("Output: pretty, raw, json, latex or markdown", "Формат вывода: pretty, raw, json, latex или markdown")))
@@ -287,6 +304,32 @@ fn default_action(context: &Context, startup: &StartupConfig) {
     #[cfg(windows)]
     ansi_term::enable_ansi_support().unwrap_or_default();
 
+    let args = &context.args;
+    if args.first().map(String::as_str) == Some("symbolic") {
+        if !(4..=7).contains(&args.len()) {
+            fail(tr(
+                "Usage: kalker symbolic OP EXPR VARIABLE [POINT_OR_REPLACEMENT] [ORDER] [ASSUMPTION]",
+                "Формат: kalker symbolic ОПЕРАЦИЯ ВЫРАЖЕНИЕ ПЕРЕМЕННАЯ [ТОЧКА_ИЛИ_ЗАМЕНА] [ПОРЯДОК] [ПРЕДПОЛОЖЕНИЕ]"));
+        }
+        let order = args
+            .get(5)
+            .map(|s| {
+                s.parse::<u8>()
+                    .unwrap_or_else(|_| fail("Invalid symbolic order."))
+            })
+            .unwrap_or(1);
+        let param = args.get(4).map(String::as_str).filter(|s| *s != "_");
+        let assume = args.get(6).map(String::as_str).unwrap_or("real");
+        let output =
+            kalk::symbolic_calculus::run(&args[1], &args[2], &args[3], param, order, assume)
+                .unwrap_or_else(|e| fail(&e.localized(active())));
+        println!("{output}");
+        return;
+    }
+    if args.first().map(String::as_str) == Some("tutor") {
+        tutorial::run(&args[1..], active()).unwrap_or_else(|e| fail(&e));
+        return;
+    }
     let s = &startup.settings;
     let profile = startup
         .profile
@@ -417,6 +460,9 @@ fn default_action(context: &Context, startup: &StartupConfig) {
     };
     let style = output::Style::parse(output_name)
         .unwrap_or_else(|| fail(tr("Invalid output format.", "Недопустимый формат вывода.")));
+    if let Some(value) = string_option(context, "auto-precision") {
+        output::auto_precision(&value).unwrap_or_else(|e| fail(&e));
+    }
     let cli_display_digits = string_option(context, "display-digits");
     let display_digits = cli_display_digits
         .as_deref()

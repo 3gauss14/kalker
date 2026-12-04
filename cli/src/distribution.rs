@@ -157,10 +157,16 @@ pub(crate) fn command(args: &[String]) -> Option<Result<(), String>> {
             print_doctor();
             Some(Ok(()))
         }
-        Some("update") if args.len() == 1 => Some(Err(
-            "Usage: kalker update <local-artifact.exe> <version> <trusted-sha256>. No automatic download is performed.".into(),
-        )),
+        Some("update") if args.len() == 1 => Some(stage_maintenance("Update", &[])),
+        Some("update") if args.get(1).is_some_and(|argument| argument == "--channel") => {
+            if args.len() == 3 && matches!(args[2].as_str(), "stable" | "experimental") {
+                Some(stage_maintenance("Update", &args[1..]))
+            } else {
+                Some(Err("Use kalker update --channel stable or --channel experimental.".into()))
+            }
+        }
         Some("update") if args.len() == 4 => Some(stage_maintenance("Update", &args[1..])),
+        Some("update") => Some(Err("Usage: kalker update [--channel stable|experimental], or kalker update <local-artifact.exe> <version> <trusted-sha256>.".into())),
         Some("rollback") if args.len() == 1 => Some(stage_maintenance("Rollback", &[])),
         _ => None,
     }
@@ -211,29 +217,30 @@ fn stage_maintenance(action: &str, args: &[String]) -> Result<(), String> {
     }
     // Script source is compiled into this binary. User values enter exclusively
     // through environment variables, never interpolated into script source.
-    let script = format!(
-        r#"$ErrorActionPreference = 'Stop'
-try {{
+    let script = r#"$ErrorActionPreference = 'Stop'
+try {
   $owner = [int]$env:KALKER_MAINTENANCE_PID
   $running = Get-Process -Id $owner -ErrorAction SilentlyContinue
-  if ($running -and -not $running.WaitForExit(45000)) {{
+  if ($running -and -not $running.WaitForExit(45000)) {
     throw 'The calculator did not exit; no executable was replaced.'
-  }}
-  $options = @{{Action = $env:KALKER_MAINTENANCE_ACTION; InstallDir = $env:KALKER_MAINTENANCE_ROOT}}
-  if ($options.Action -eq 'Update') {{
-    $options.Artifact = $env:KALKER_MAINTENANCE_ARTIFACT
-    $options.Version = $env:KALKER_MAINTENANCE_VERSION
-    $options.ExpectedSha256 = $env:KALKER_MAINTENANCE_SHA256
-  }}
-  & {{
-{}
-  }} @options
-}} catch {{
+  }
+  $options = @{Action = $env:KALKER_MAINTENANCE_ACTION; InstallDir = $env:KALKER_MAINTENANCE_ROOT}
+  if ($options.Action -eq 'Update') {
+    if ($env:KALKER_MAINTENANCE_CHANNEL) {
+      $options.Channel = $env:KALKER_MAINTENANCE_CHANNEL
+      $options.VerifiedReleaseFetcher = [ScriptBlock]::Create($env:KALKER_BUNDLED_FETCHER)
+    } else {
+      $options.Artifact = $env:KALKER_MAINTENANCE_ARTIFACT
+      $options.Version = $env:KALKER_MAINTENANCE_VERSION
+      $options.ExpectedSha256 = $env:KALKER_MAINTENANCE_SHA256
+    }
+  }
+  $installer = [ScriptBlock]::Create($env:KALKER_BUNDLED_INSTALLER)
+  & $installer @options
+} catch {
   [Console]::Error.WriteLine($_.Exception.Message)
   exit 1
-}}"#,
-        include_str!("distribution/kalker-install.ps1")
-    );
+}"#;
     let windows = env::var_os("SystemRoot").ok_or("SystemRoot is not set.")?;
     let powershell = PathBuf::from(windows).join("System32/WindowsPowerShell/v1.0/powershell.exe");
     let mut process = Command::new(powershell);
@@ -244,11 +251,28 @@ try {{
             "-NonInteractive",
             "-EncodedCommand",
         ])
-        .arg(encode_powershell(&script))
+        .arg(encode_powershell(script))
+        .env(
+            "KALKER_BUNDLED_INSTALLER",
+            include_str!("distribution/kalker-install.ps1"),
+        )
+        .env_remove("KALKER_MAINTENANCE_CHANNEL")
         .env("KALKER_MAINTENANCE_PID", std::process::id().to_string())
         .env("KALKER_MAINTENANCE_ACTION", action)
         .env("KALKER_MAINTENANCE_ROOT", root);
-    if action == "Update" {
+    if action == "Update" && (args.is_empty() || args[0] == "--channel") {
+        let channel = args.get(1).map(String::as_str).unwrap_or_else(|| {
+            if option_env!("KALKER_RELEASE_CHANNEL") == Some("experimental") {
+                "experimental"
+            } else {
+                "stable"
+            }
+        });
+        process.env("KALKER_MAINTENANCE_CHANNEL", channel).env(
+            "KALKER_BUNDLED_FETCHER",
+            include_str!("distribution/fetch-release.ps1"),
+        );
+    } else if action == "Update" {
         let artifact = std::path::absolute(&args[0])
             .map_err(|error| format!("Cannot read local artifact: {error}"))?;
         if args[2].len() != 64 || !args[2].bytes().all(|byte| byte.is_ascii_hexdigit()) {

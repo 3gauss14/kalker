@@ -47,7 +47,7 @@ export function createEngineClient(makeWorker, computationLimit = 5_000, startup
                 const active = pending;
                 pending = undefined;
                 if (data.error !== undefined) active.reject(new Error(data.error));
-                else active.resolve(data.value);
+                else active.resolve(data.math ?? data.value);
             }
         };
         current.onerror = () => {
@@ -63,13 +63,13 @@ export function createEngineClient(makeWorker, computationLimit = 5_000, startup
     }
 
     return {
-        evaluate(input, base, language) {
+        evaluate(input, base, language, angleUnit) {
             return new Promise((resolve, reject) => {
                 if (pending) {
                     reject(new Error(text(language, "A calculation is already running.", "Вычисление уже выполняется.")));
                     return;
                 }
-                pending = { request: language ? { input, base, language } : { input, base }, resolve, reject };
+                pending = { request: { input, base, ...(language ? {language} : {}), ...(angleUnit ? {angleUnit} : {}) }, resolve, reject };
                 try {
                     if (!worker) initialize();
                     else if (ready) dispatch();

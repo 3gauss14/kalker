@@ -1,14 +1,18 @@
-const [topic = 'linear', seedInput = '42', countInput = '5', flag, problemInput, hintInput] = process.argv.slice(2);
+const [topic = 'linear', seedInput = '42', countInput = '5', flag, problemInput, hintInput, ...extra] = process.argv.slice(2);
 let state = Number(seedInput);
 const count = Number(countInput);
 const problem = Number(problemInput);
 const hint = Number(hintInput);
-const hints = flag === '--hint';
+const validProblem = Number.isInteger(problem) && problem >= 1 && problem <= count;
+const mode = flag === '--hint' && validProblem && [1,2,3].includes(hint) ? 'hint'
+    : flag === '--answer' && validProblem && hintInput === undefined ? 'answer'
+    : flag === '--checks' && problemInput === undefined ? 'checks'
+    : flag === undefined ? 'questions' : undefined;
 if (!['linear','calculus','number-theory','combinatorics'].includes(topic) ||
-    !Number.isInteger(state) || state < 0 || state > 0xffffffff ||
-    !Number.isInteger(count) || count < 1 || count > 100 ||
-    (flag && (!hints || !Number.isInteger(problem) || problem < 1 || problem > count || ![1,2,3].includes(hint)))) {
-    console.error('usage: node scripts/make-exercises.mjs linear|calculus|number-theory|combinatorics [uint32 seed] [1–100] [--hint problem 1|2|3]');
+    !/^\d+$/.test(seedInput) || !Number.isInteger(state) || state < 0 || state > 0xffffffff ||
+    !/^\d+$/.test(countInput) || !Number.isInteger(count) || count < 1 || count > 100 ||
+    !mode || extra.length > 0) {
+    console.error('usage: node scripts/make-exercises.mjs linear|calculus|number-theory|combinatorics [uint32 seed] [1–100] [--hint problem 1|2|3 | --answer problem | --checks]');
     process.exit(2);
 }
 const seed = state;
@@ -19,18 +23,23 @@ function draw(lo, hi) {
 function gcd(a,b){while(b) [a,b]=[b,a%b]; return a;}
 function choose(n,k){let r=1;for(let i=1;i<=k;i++)r=r*(n-i+1)/i;return r;}
 function emit(i, question, answer, assertion, steps) {
-    if (hints) {
-        if(i===problem) {
-            console.log(question);
-            console.log(`Hint ${hint}: ${steps[hint-1]}`);
-        }
-    } else {
+    if (mode === 'questions') {
+        console.log(`# ${i}. ${question}`);
+    } else if (mode === 'checks') {
         console.log(`# ${i}. ${question} Expected: ${answer}.\n${assertion};`);
+    } else if (i === problem) {
+        console.log(question);
+        if (mode === 'hint') console.log(`Hint ${hint}: ${steps[hint-1]}`);
+        if (mode === 'answer') console.log(`Solution: ${answer}`);
     }
 }
-if(!hints) {
+if (mode === 'questions' || mode === 'checks') {
     console.log(`# Kalker exercise sheet: ${topic}, seed ${seed}`);
-    console.log('# Edit or remove an assert to try a variant. Run with kalker --run.');
+    if (mode === 'questions') {
+        console.log('# Use --hint PROBLEM LEVEL (1–3) for one hint or --answer PROBLEM to reveal an answer.');
+    } else {
+        console.log('# Answer checks requested. Run with kalker --run.');
+    }
 }
 for(let i=1;i<=count;i++){
     if(topic==='linear'){
@@ -56,4 +65,4 @@ for(let i=1;i<=count;i++){
         ]);
     }
 }
-if(!hints) console.log('true');
+if (mode === 'checks') console.log('true');

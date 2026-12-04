@@ -470,9 +470,20 @@ fn parse_to(context: &mut Context) -> Result<Expr, KalkError> {
 
     if match_token(context, TokenKind::ToKeyword) {
         advance(context);
-        let right = Expr::Var(Identifier::from_full_name(
-            &consume(context, TokenKind::Identifier)?.value,
-        ));
+        let target_name = peek(context).value.clone();
+        let target = if !context.symbol_table.get_mut().contains_unit(&target_name) {
+            crate::dimensions::parse_suffix(&context.tokens, context.pos)?
+        } else {
+            None
+        };
+        let name = match target {
+            Some((label, end)) => {
+                context.pos = end;
+                label
+            }
+            None => consume(context, TokenKind::Identifier)?.value.clone(),
+        };
+        let right = Expr::Var(Identifier::from_full_name(&name));
 
         return Ok(Expr::Binary(
             Box::new(left),
@@ -541,6 +552,25 @@ fn parse_unit(context: &mut Context) -> Result<Expr, KalkError> {
                 advance(context).value.to_string(),
                 Box::new(expr),
             ));
+        }
+    }
+
+    if !context.parsing_unit_decl && match_token(context, TokenKind::Identifier) {
+        let suffix = peek(context).clone();
+        let previous = previous(context);
+        let spaced =
+            suffix.span.0 > previous.span.1 || previous.value.ends_with(char::is_whitespace);
+        // Keep 2m as implicit multiplication when m is a math identifier.
+        // Explicit whitespace distinguishes a single-letter SI suffix.
+        if (spaced || suffix.value.chars().count() > 1)
+            && !context.symbol_table.get_mut().contains_var(&suffix.value)
+        {
+            if let Some((label, end)) =
+                crate::dimensions::parse_suffix(&context.tokens, context.pos)?
+            {
+                context.pos = end;
+                return Ok(Expr::Unit(label, Box::new(expr)));
+            }
         }
     }
 
@@ -1747,4 +1777,107 @@ pub fn simplify_real(
         return Err(KalkError::UnableToParseExpression);
     };
     crate::real_simplify::simplify(expr, variable)
+}
+
+/// Exact rational/Boolean signature of a single expression or literal
+/// vector/matrix of exact components. None means proof unavailable.
+pub fn answer_signature(context: &mut Context, source: &str) -> Option<String> {
+    let mut scratch = context.fork();
+    let statements = parse(&mut scratch, source).ok()?;
+    let [statement] = statements.as_slice() else {
+        return None;
+    };
+    crate::answer_signature::for_statement(
+        statement,
+        &scratch.tokens,
+        scratch.symbol_table.get_mut(),
+    )
+}
+
+/// Optional numerical reruns in an isolated copy of the pre-evaluation
+/// state. Commit only the chosen successful result. Display labels never
+/// promise a certified error bound.
+#[cfg(feature = "rug")]
+pub fn eval_auto_precision(
+    context: &mut Context,
+    source: &str,
+    bits: u32,
+    digits: u32,
+) -> Result<Option<CalculationResult>, KalkError> {
+    use crate::kalk_value::KalkValue::Number;
+    if !(1..=128).contains(&digits) {
+        return Err(KalkError::EvaluationError(
+            "Automatic precision target must be from 1 to 128 digits".into(),
+        ));
+    }
+    let mut selected = context.fork();
+    let mut result = eval(&mut selected, source, bits)?;
+    let Some(ref mut previous) = result else {
+        *context = selected;
+        return Ok(result);
+    };
+    if !previous.is_approximation()
+        || !matches!(previous.value(), Number(..))
+        || !previous.value().is_finite()
+    {
+        *context = selected;
+        return Ok(result);
+    }
+    let mut precision = bits;
+    let mut reruns = 0;
+    let mut stable = false;
+    let mut failed = false;
+    for _ in 0..3 {
+        if precision >= 16_384 {
+            break;
+        }
+        let next = precision.saturating_mul(2).min(16_384);
+        let mut trial = context.fork();
+        let candidate = match eval(&mut trial, source, next) {
+            Ok(Some(value)) => value,
+            Ok(None) | Err(_) => {
+                failed = true;
+                break;
+            }
+        };
+        let (Number(a, b, u), Number(c, d, v)) = (previous.value(), candidate.value()) else {
+            failed = true;
+            break;
+        };
+        if u != v || !candidate.value().is_finite() {
+            failed = true;
+            break;
+        }
+        let distance = (c.clone() - a).hypot(&(d.clone() - b));
+        let scale = c.clone().hypot(d).max(&a.clone().hypot(b)).clone();
+        stable =
+            next >= digits.saturating_mul(4) && distance <= scale * 10f64.powi(-(digits as i32));
+        *previous = candidate;
+        selected = trial;
+        precision = next;
+        reruns += 1;
+        if stable {
+            break;
+        }
+    }
+    let reason = if failed {
+        "a higher-precision retry failed"
+    } else if stable {
+        "successive values agree"
+    } else {
+        "precision or attempt budget exhausted"
+    };
+    let reason_ru = if failed {
+        "повтор с повышенной точностью не удался"
+    } else if stable {
+        "соседние результаты согласуются"
+    } else {
+        "исчерпан лимит точности или числа повторов"
+    };
+    previous.append_trace(
+        format!("Automatic precision: {reruns} reruns; {precision} bits; {reason}. Agreement is not an error bound."),
+        format!("Автоповышение точности: повторов {reruns}; {precision} бит; {reason_ru}. Совпадение не доказывает границу ошибки.")
+    );
+    *context = selected;
+    Ok(result)
 }

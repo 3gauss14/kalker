@@ -168,23 +168,45 @@ pub(super) fn run(
             canvas.draw(curve, x, y);
         }
         let notes = if name == "plotmarks" {
-            marks(&curves, |point| {
-                if let (Some(a), Some(b)) = (x.fraction(point.0), y.fraction(point.1)) {
-                    let (u, v) = (canvas.dot_x(a), canvas.dot_y(b));
-                    for col in u.saturating_sub(1)..=(u + 1).min(2 * w - 1) {
-                        canvas.put(col, v);
-                    }
-                    for row in v.saturating_sub(1)..=(v + 1).min(4 * (h - 3) - 1) {
-                        canvas.put(u, row);
+            let mut labels = String::new();
+            for curve in &curves {
+                for pole in possible_poles(curve) {
+                    if let Some(a) = x.fraction(pole) {
+                        let column = canvas.dot_x(a);
+                        for row in (1..4 * (h - 3)).step_by(4) {
+                            canvas.put(column, row);
+                        }
+                        let _ = write!(
+                            labels,
+                            "\n{} x≈{:.4}",
+                            tr(
+                                "Possible vertical asymptote:",
+                                "Возможная вертикальная асимптота:"
+                            ),
+                            pole
+                        );
                     }
                 }
-            })
+            }
+            labels
+                + &marks(&curves, |point| {
+                    if let (Some(a), Some(b)) = (x.fraction(point.0), y.fraction(point.1)) {
+                        let (u, v) = (canvas.dot_x(a), canvas.dot_y(b));
+                        for col in u.saturating_sub(1)..=(u + 1).min(2 * w - 1) {
+                            canvas.put(col, v);
+                        }
+                        for row in v.saturating_sub(1)..=(v + 1).min(4 * (h - 3) - 1) {
+                            canvas.put(u, row);
+                        }
+                    }
+                })
         } else {
             String::new()
         };
         let image = if name == "plotcolor"
             && atty::is(atty::Stream::Stdout)
             && std::env::var_os("NO_COLOR").is_none()
+            && palette().2
         {
             colored(&curves, canvas, x, y)
         } else {
@@ -275,7 +297,7 @@ fn svg_curves(curves: &[Curve], x: Range, y: Range) -> String {
         let _ = write!(
             out,
             r#"<path fill="none" stroke="{}" stroke-width="2" d=""#,
-            COLORS[i % COLORS.len()]
+            palette().0[i % COLORS.len()]
         );
         let mut prior = None::<Point>;
         for p in curve {
@@ -302,9 +324,72 @@ fn svg_curves(curves: &[Curve], x: Range, y: Range) -> String {
     out.push_str("</svg>");
     out
 }
+// A display heuristic, not a proof: both sides of a candidate gap
+// must grow toward it and reverse sign. A bounded step is not a pole.
+fn possible_poles(curve: &Curve) -> Vec<f64> {
+    let mut magnitude: Vec<f64> = curve.iter().flatten().map(|p| p.1.abs()).collect();
+    if magnitude.len() < 12 {
+        return Vec::new();
+    }
+    magnitude.sort_unstable_by(f64::total_cmp);
+    let scale = magnitude[magnitude.len() / 2].max(f64::MIN_POSITIVE);
+    let mut result = Vec::new();
+    for index in 2..curve.len() - 3 {
+        let (left, right) = match (curve[index], curve[index + 1]) {
+            (Some(a), Some(b)) => (a, b),
+            (Some(a), None) => {
+                if let Some(b) = curve[index + 2] {
+                    (a, b)
+                } else {
+                    continue;
+                }
+            }
+            _ => continue,
+        };
+        let (Some(a), Some(b)) = (curve[index - 2], curve[index + 3]) else {
+            continue;
+        };
+        if left.1.is_sign_negative() != right.1.is_sign_negative()
+            && left.1.is_sign_negative() == a.1.is_sign_negative()
+            && right.1.is_sign_negative() == b.1.is_sign_negative()
+            && left.1.abs() / scale > 5.0
+            && right.1.abs() / scale > 5.0
+            && left.1.abs() / a.1.abs() > 1.5
+            && right.1.abs() / b.1.abs() > 1.5
+        {
+            result.push(interpolate(left.0, right.0, 0.5));
+            if result.len() == 4 {
+                break;
+            }
+        }
+    }
+    result
+}
+
+fn palette() -> ([&'static str; 6], [u8; 6], bool) {
+    match std::env::var("KALKER_PLOT_PALETTE").ok().as_deref() {
+        Some("mono") => (["#eef0f3"; 6], [0; 6], false),
+        Some("warm") => (
+            [
+                "#ffc777", "#ff8c70", "#f34d95", "#a891ff", "#e8e090", "#ffadca",
+            ],
+            [33, 31, 35, 34, 32, 36],
+            true,
+        ),
+        Some("contrast") => (
+            [
+                "#ffea00", "#08f7fe", "#ff00ba", "#ffffff", "#04ff00", "#ff7700",
+            ],
+            [93, 96, 95, 97, 92, 91],
+            true,
+        ),
+        _ => (COLORS, [36, 33, 35, 32, 31, 34], true),
+    }
+}
 fn marks(curves: &[Curve], mut mark: impl FnMut(Point)) -> String {
     let mut out = String::new();
     for (index, curve) in curves.iter().enumerate() {
+        let poles = possible_poles(curve);
         let mut zeros = Vec::new();
         let mut extrema = Vec::new();
         let scale = curve.iter().flatten().map(|p| p.1.abs()).fold(0., f64::max);
@@ -314,6 +399,7 @@ fn marks(curves: &[Curve], mut mark: impl FnMut(Point)) -> String {
                     && b.1.abs() < scale * 0.2
                     && c.1.abs() < scale * 0.2
                     && (b.1 == 0.0 || b.1.signum() != c.1.signum())
+                    && !poles.iter().any(|&p| b.0 <= p && p <= c.0)
                 {
                     let t = if b.1 == 0.0 {
                         0.0
@@ -341,12 +427,17 @@ fn marks(curves: &[Curve], mut mark: impl FnMut(Point)) -> String {
     for i in 0..curves.len() {
         for j in i + 1..curves.len() {
             let mut hits = Vec::new();
+            let poles: Vec<_> = possible_poles(&curves[i])
+                .into_iter()
+                .chain(possible_poles(&curves[j]))
+                .collect();
             for (u, v) in curves[i].windows(2).zip(curves[j].windows(2)) {
                 if let ([Some(a), Some(b)], [Some(c), Some(d)]) = (u, v) {
                     let (l, r) = (a.1 - c.1, b.1 - d.1);
                     if hits.len() < 5
                         && l.is_finite()
                         && r.is_finite()
+                        && !poles.iter().any(|&p| a.0 <= p && p <= b.0)
                         && (l == 0.0 && r != 0.0
                             || l != 0.0 && r != 0.0 && l.signum() != r.signum())
                     {
@@ -385,7 +476,7 @@ fn colored(curves: &[Curve], base: Canvas, x: Range, y: Range) -> String {
                 continue;
             }
             if let Some(n) = layers.iter().position(|layer| layer.cells[i] != 0) {
-                let _ = write!(out, "\x1b[{}m", [36, 33, 35, 32, 31, 34][n % 6]);
+                let _ = write!(out, "\x1b[{}m", palette().1[n % 6]);
             }
             out.push(char::from_u32(0x2800 + u32::from(mask)).unwrap());
             out.push_str("\x1b[0m");
@@ -566,6 +657,18 @@ mod tests {
                 input
             );
         }
+    }
+    #[test]
+    fn pole_detector_distinguishes_reciprocal_from_bounded_step() {
+        let reciprocal = (-60..=60)
+            .map(|k| (k != 0).then(|| (k as f64 / 60.0, 60.0 / k as f64)))
+            .collect();
+        let step = (-60..=60)
+            .map(|k| Some((k as f64 / 60.0, if k < 0 { -1.0 } else { 1.0 })))
+            .collect();
+        let poles = possible_poles(&reciprocal);
+        assert!(poles.iter().any(|x| x.abs() < 1e-12));
+        assert!(possible_poles(&step).is_empty());
     }
     #[test]
     fn svg_leaves_gaps_and_escapes_input_by_not_embedding_it() {
