@@ -1,0 +1,4 @@
+(pi_hex(1) = 2) and (pi_hex(2) = 4) and (partition(19) = 490) and (bernoulli(12) = (-691, 2730)) and
+(rref([1, 2, 3; 2, 4, 6]) = [1, 2, 3; 0, 0, 0]) and
+(length(rref_steps([1, 2, 3; 2, 4, 6])) > 1) and
+(orthogonalize([1, 1; 0, 1]) = [1, 0; 0, 1])

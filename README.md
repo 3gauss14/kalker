@@ -85,6 +85,35 @@ Native builds with `rug` use MPFR for real arguments. Complex arguments
 for `Re(s) >= -4` and `|Im(s)| <= 128`; negative even integers are
 handled exactly. The complex approximation does not target arbitrary precision.
 
+
+## Math toolkit (fork)
+
+The extended toolkit adds the following functions. Unless stated otherwise,
+special functions are numerical approximations, not arbitrary-precision
+complex implementations.
+
+| Function | Example and result |
+| --- | --- |
+| `lambertw(z[, k])` | `lambertw(-0.1, -1) ≈ -3.5771521`. Solves `w*exp(w) = z`; default branch 0, integer branches from −1024 to 1024. Uses binary64. |
+| `polylog(s, z)` | `polylog(2, i) = -(pi^2)/48 + i*beta_dirichlet(2)`. General series: `Re(s) >= -1`, `abs(Im(s)) <= 64`, `abs(z) <= 0.99`. Orders 0 and 1 use closed forms; order 2 supports continuation up to `abs(z) <= 1e150`. Special values at `z = 1, -1, i, -i` use zeta, eta or beta with their own limits. |
+| `beta_dirichlet(s)` | `beta_dirichlet(2) ≈ 0.9159655942` (Catalan's constant), for `Re(s) >= -128` and `abs(Im(s)) <= 64`. |
+| `zetazero(n)` | `zetazero(1) ≈ 0.5 + 14.1347251417i`. Refines a bracket for each of the first 42 positive ordinates; indexes start at 1. |
+| `loggamma(z)` | `loggamma(5) = ln(24)`. Analytic logarithm of gamma continued from the positive real axis, taking the upper-side limit on the negative axis. Requires `Re(z) >= -128`, `abs(z) <= 1e6`, and excludes poles. |
+| `erf(x)`, `erfc(x)`, `erfinv(x)` | `erf(1) ≈ 0.8427007929`, `erfc(1) ≈ 0.1572992071`, and `erfinv(erf(1)) ≈ 1`. Inputs are real; the inverse requires `-1 < x < 1`. |
+| `pi_hex(n)` | `pi_hex(1) = 2` gives the first hexadecimal digit after the point. The output is an integer from 0 to 15. The BBP algorithm does not compute earlier digits; supported indices are 1 to 1,000,000. |
+| `bernoulli(n)` | `bernoulli(12) = (-691, 2730)`. Returns the exact numerator and positive denominator; `B_1 = -1/2`. Maximum index 128 with rug, 34 without. |
+| `partition(n)` | `partition(19) = 490` and `partition(0) = 1`. Exact integer counts up to index 5000 with rug, 299 without. |
+| `rref(A)`, `rref_steps(A)` | `rref([1,2,3; 2,4,6]) = [1,2,3; 0,0,0]`. `rref_steps` returns the starting matrix followed by snapshots through the final result. Input must be a real unitless matrix. |
+| `orthogonalize(A)` | `orthogonalize([1,1; 0,1]) = [1,0; 0,1]`. Orthonormalizes **columns** of a real unitless matrix using modified Gram–Schmidt; rejects dependent columns. |
+| `gaussquad(f, a, b, n)` | `gaussquad(x^4, 0, 1, 3) ≈ 0.2`. Pass a unary function name or an expression in local `x`. |
+| `contourint(f, path, a, b[, n])` | `contourint(1/z, exp(i*t), 0, 2*pi) ≈ 2*pi*i`. Pass unary function names or expressions in local `z` (integrand) and local `t` (path). Defaults to 64 nodes. |
+
+Both quadratures accept 1 to 128 nodes and finite real interval endpoints.
+Inputs to both integrators are unitless. The contour integrator uses numerical
+differentiation of a smooth path.
+These are fixed-order quadratures, not adaptive methods with error bounds.
+Use the CLI's `--raw` option to print large exact results without display rounding.
+
 # Contributing
 
 ## kalk and cli (Rust)

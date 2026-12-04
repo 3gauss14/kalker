@@ -33,6 +33,7 @@ pub struct Context {
     unit_decl_base_unit: Option<String>,
     other_radix: Option<u8>,
     current_stmt_start_pos: usize,
+    quadrature_variables: Vec<&'static str>,
     max_recursion_depth: Option<u32>,
 }
 
@@ -50,6 +51,7 @@ impl Context {
             unit_decl_base_unit: None,
             other_radix: None,
             current_stmt_start_pos: 0,
+            quadrature_variables: Vec::new(),
             max_recursion_depth: None,
         };
 
@@ -669,9 +671,59 @@ fn parse_equation_system(context: &mut Context) -> Result<Expr, KalkError> {
     Ok(Expr::Vector(equations))
 }
 
+// Only these built-ins accept function names as arguments; do not make a bare
+// function a first-class value in the rest of Kalker.
+fn parse_quadrature_call(
+    context: &mut Context,
+    identifier: Identifier,
+) -> Result<Expr, KalkError> {
+    let ending = match advance(context).kind {
+        TokenKind::OpenParenthesis => TokenKind::ClosedParenthesis,
+        TokenKind::OpenBrace => TokenKind::ClosedBrace,
+        _ => unreachable!(),
+    };
+    let mut args = Vec::new();
+    skip_newlines(context);
+    while !match_token(context, ending) {
+        if let Some(variable) = interpreter::quadrature_variable(&identifier.full_name, args.len()) {
+            let next_name = peek(context).value.clone();
+            let is_named_function = match_token(context, TokenKind::Identifier)
+                && next_name != variable
+                && matches!(peek_next(context).kind, TokenKind::Comma)
+                && context.symbol_table.get_mut().contains_fn(&next_name);
+            if is_named_function {
+                args.push(Expr::Var(Identifier::from_full_name(&advance(context).value)));
+            } else {
+                context.quadrature_variables.push(variable);
+                let result = parse_expr(context);
+                context.quadrature_variables.pop();
+                args.push(result?);
+            }
+        } else {
+            args.push(parse_expr(context)?);
+        }
+        skip_newlines(context);
+        if match_token(context, ending) {
+            break;
+        }
+        consume(context, TokenKind::Comma)?;
+        skip_newlines(context);
+    }
+    consume(context, ending)?;
+    Ok(Expr::FnCall(identifier, args))
+}
+
 fn parse_identifier(context: &mut Context) -> Result<Expr, KalkError> {
     let at_start_of_line = context.current_stmt_start_pos == context.pos;
     let identifier = Identifier::from_full_name(&advance(context).value);
+    let explicit_call = match_token(context, TokenKind::OpenParenthesis)
+        || match_token(context, TokenKind::OpenBrace);
+    if explicit_call && interpreter::quadrature_variable(&identifier.full_name, 0).is_some() {
+        return parse_quadrature_call(context, identifier);
+    }
+    if !explicit_call && context.quadrature_variables.contains(&identifier.full_name.as_str()) {
+        return Ok(Expr::Var(identifier));
+    }
 
     let mut log_base = None;
     if identifier.full_name.starts_with("log") {

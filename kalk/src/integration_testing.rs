@@ -33,6 +33,21 @@ mod tests {
             .get_value()
     }
 
+    #[test]
+    fn toolkit_matrix_validation_is_not_replaced_by_elementwise_errors() {
+        let mut context = crate::parser::Context::new();
+        let expression = "orthogonalize([1, 2; 2, 4])";
+        #[cfg(feature = "rug")]
+        let result = crate::parser::eval(&mut context, expression, 58);
+        #[cfg(not(feature = "rug"))]
+        let result = crate::parser::eval(&mut context, expression);
+        assert!(matches!(
+            result,
+            Err(crate::errors::KalkError::EvaluationError(message))
+                if message.contains("linearly dependent")
+        ));
+    }
+
     fn is_true(x: KalkValue) -> bool {
         if let KalkValue::Boolean(boolean) = x {
             boolean
@@ -61,6 +76,10 @@ mod tests {
     #[test_case("variables")]
     #[test_case("vectors")]
     #[test_case("zeta")]
+    #[test_case("toolkit_zeros")]
+    #[test_case("toolkit_algebra")]
+    #[test_case("toolkit_special")]
+    #[test_case("toolkit_integrals")]
     fn test_file(name: &str) {
         assert!(is_true(eval_file(name)));
     }

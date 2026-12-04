@@ -5,7 +5,12 @@ use lazy_static::lazy_static;
 use std::collections::HashMap;
 use FuncType::*;
 
+mod integer_math;
+mod lambert_erf;
+mod matrix_methods;
+mod poly_beta_gamma;
 mod zeta;
+mod zeta_zeros;
 
 #[cfg(feature = "rug")]
 pub mod with_rug;
@@ -89,6 +94,19 @@ lazy_static! {
         m.insert("transpose", (UnaryFuncInfo(transpose, Other), ""));
         m.insert("trunc", (UnaryFuncInfo(trunc, Other), ""));
         m.insert("zeta", (UnaryFuncInfo(zeta, Other), ""));
+        m.insert("zetazero", (UnaryFuncInfo(zetazero, Other), ""));
+        m.insert("lambertw", (UnaryFuncInfo(lambertw, Other), ""));
+        m.insert("beta_dirichlet", (UnaryFuncInfo(beta_dirichlet, Other), ""));
+        m.insert("loggamma", (UnaryFuncInfo(loggamma, Other), ""));
+        m.insert("erf", (UnaryFuncInfo(erf, Other), ""));
+        m.insert("erfc", (UnaryFuncInfo(erfc, Other), ""));
+        m.insert("erfinv", (UnaryFuncInfo(erfinv, Other), ""));
+        m.insert("pi_hex", (UnaryFuncInfo(pi_hex, Other), ""));
+        m.insert("bernoulli", (UnaryFuncInfo(bernoulli, Other), ""));
+        m.insert("partition", (UnaryFuncInfo(partition, Other), ""));
+        m.insert("rref", (UnaryFuncInfo(rref, Other), ""));
+        m.insert("rref_steps", (UnaryFuncInfo(rref_steps, Other), ""));
+        m.insert("orthogonalize", (UnaryFuncInfo(orthogonalize, Other), ""));
         m.insert("trace", (UnaryFuncInfo(trace, Other), ""));
         m.insert("det", (UnaryFuncInfo(determinant, Other), ""));
         m.insert("determinant", (UnaryFuncInfo(determinant, Other), ""));
@@ -106,6 +124,8 @@ lazy_static! {
         m.insert("lcm", (BinaryFuncInfo(lcm, Other), ""));
         m.insert("log", (BinaryFuncInfo(logx, Other), ""));
         m.insert("root", (BinaryFuncInfo(nth_root, Other), ""));
+        m.insert("lambertw", (BinaryFuncInfo(lambertw_branch, Other), ""));
+        m.insert("polylog", (BinaryFuncInfo(polylog, Other), ""));
         m.insert("nCr", (BinaryFuncInfo(ncr, Other), ""));
         m.insert("comb", (BinaryFuncInfo(ncr, Other), ""));
         m.insert("nPr", (BinaryFuncInfo(npr, Other), ""));
@@ -195,6 +215,7 @@ pub fn is_prelude_func(identifier: &str) -> bool {
         || identifier == "integrate"
         || identifier == "integral"
         || identifier == "∫"
+        || matches!(identifier, "gaussquad" | "contourint")
         || UNARY_FUNCS.contains_key(identifier)
         || BINARY_FUNCS.contains_key(identifier)
         || VECTOR_FUNCS.contains_key(identifier)
@@ -278,7 +299,12 @@ fn from_angle_unit(
 pub mod funcs {
     use std::cmp::Ordering;
 
+    pub use super::integer_math::{bernoulli, partition, pi_hex};
+    pub use super::lambert_erf::{erf, erfc, erfinv, lambertw, lambertw_branch};
+    pub use super::matrix_methods::{orthogonalize, rref, rref_steps};
+    pub use super::poly_beta_gamma::{beta_dirichlet, loggamma, polylog};
     pub use super::zeta::zeta;
+    pub use super::zeta_zeros::zetazero;
 
     #[cfg(not(feature = "rug"))]
     pub use super::regular::funcs::*;

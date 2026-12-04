@@ -10,6 +10,21 @@ use crate::symbol_table::SymbolTable;
 use crate::{as_number_or_zero, numerical};
 use crate::{float, prelude};
 
+mod quadrature;
+
+pub(crate) fn quadrature_variable(name: &str, position: usize) -> Option<&'static str> {
+    match (name, position) {
+        ("gaussquad", 0) => Some("x"),
+        ("contourint", 0) => Some("z"),
+        ("contourint", 1) => Some("t"),
+        _ => None,
+    }
+}
+
+pub(crate) fn quadrature_binding_name(variable: &str) -> String {
+    format!("#quadrature_{}", variable)
+}
+
 pub const DEFAULT_MAX_RECURSION_DEPTH: u32 = 256;
 
 pub struct Context<'a> {
@@ -410,6 +425,14 @@ pub(crate) fn eval_fn_call_expr(
                 }
             }
         }
+        "gaussquad" => {
+            context.is_approximation = true;
+            return quadrature::gaussquad(context, expressions);
+        }
+        "contourint" => {
+            context.is_approximation = true;
+            return quadrature::contourint(context, expressions);
+        }
         "integrate" => {
             context.is_approximation = true;
 
@@ -490,7 +513,16 @@ pub(crate) fn eval_fn_call_expr(
     };
 
     if let Some((result, _)) = prelude_func {
-        if result.is_err() && expressions.len() == 1 {
+        context.is_approximation |= matches!(
+            identifier.full_name.as_str(),
+            "lambertw" | "polylog" | "beta_dirichlet" | "zetazero" | "loggamma"
+                | "erf" | "erfc" | "erfinv" | "rref" | "rref_steps" | "orthogonalize"
+        );
+        let takes_matrix = matches!(
+            identifier.full_name.as_str(),
+            "rref" | "rref_steps" | "orthogonalize"
+        );
+        if result.is_err() && expressions.len() == 1 && !takes_matrix {
             let x = eval_expr(context, &expressions[0], None)?;
 
             // If a vector/matrix was given, call the function on every item

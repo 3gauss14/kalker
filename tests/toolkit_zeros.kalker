@@ -1,0 +1,2 @@
+t = 0.000001
+(abs(Re(zetazero(1)) - 0.5) < t) and (abs(Im(zetazero(1)) - 14.134725141734694) < t)

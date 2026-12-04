@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use crate::{
     ast::{ConditionalPiece, Expr, Identifier, RangedVar, Stmt},
     errors::KalkError,
-    float, inverter,
+    float, interpreter, inverter,
     lexer::TokenKind,
     parser, prelude,
     symbol_table::SymbolTable,
@@ -11,6 +11,7 @@ use crate::{
 
 pub(crate) struct Context<'a> {
     pub(crate) symbol_table: &'a mut SymbolTable,
+    quadrature_variables: Vec<&'static str>,
     current_function_name: Option<String>,
     current_function_parameters: Option<Vec<String>>,
     equation_variable: Option<String>,
@@ -30,6 +31,7 @@ pub(crate) fn analyse_stmt(
 ) -> Result<Stmt, KalkError> {
     let mut context = Context {
         symbol_table,
+        quadrature_variables: Vec::new(),
         current_function_name: None,
         current_function_parameters: None,
         equation_variable: None,
@@ -559,6 +561,14 @@ fn analyse_var(
         None
     };
 
+    if context.quadrature_variables.contains(&identifier.full_name.as_str()) {
+        return with_adjacent(
+            build_var(context, &identifier.full_name),
+            adjacent_factor,
+            adjacent_exponent,
+        );
+    }
+
     if context.symbol_table.contains_fn(&identifier.full_name) {
         if let Some(Expr::Group(arg)) = adjacent_factor {
             return Ok(Expr::FnCall(identifier, vec![*arg]));
@@ -788,6 +798,11 @@ fn build_split_up_vars(
 }
 
 fn build_var(context: &mut Context, name: &str) -> Expr {
+    if context.quadrature_variables.contains(&name) {
+        return Expr::Var(Identifier::from_full_name(
+            &interpreter::quadrature_binding_name(name),
+        ));
+    }
     if let (Some(function_name), Some(params)) = (
         context.current_function_name.as_ref(),
         context.current_function_parameters.as_ref(),
@@ -832,6 +847,35 @@ fn analyse_fn(
     identifier: Identifier,
     arguments: Vec<Expr>,
 ) -> Result<Expr, KalkError> {
+    if interpreter::quadrature_variable(&identifier.full_name, 0).is_some() {
+        let saved_in_equation = context.in_equation;
+        context.in_equation = false;
+        let result = (|| {
+            let mut analysed = Vec::new();
+            for (position, argument) in arguments.into_iter().enumerate() {
+                if let Some(variable) =
+                    interpreter::quadrature_variable(&identifier.full_name, position)
+                {
+                    if matches!(&argument, Expr::Var(name) if name.full_name != variable
+                        && context.symbol_table.contains_fn(&name.full_name))
+                    {
+                        analysed.push(argument);
+                        continue;
+                    }
+                    context.quadrature_variables.push(variable);
+                    let result = analyse_expr(context, argument);
+                    context.quadrature_variables.pop();
+                    analysed.push(result?);
+                } else {
+                    analysed.push(analyse_expr(context, argument)?);
+                }
+            }
+            Ok(Expr::FnCall(identifier, analysed))
+        })();
+        context.in_equation = saved_in_equation;
+        return result;
+    }
+
     let is_integral = identifier.pure_name == "integrate";
     let prev_in_integral = context.in_integral;
     if is_integral {
