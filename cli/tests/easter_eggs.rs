@@ -40,9 +40,10 @@ fn hidden_commands_work_in_the_repl_without_ansi_animation() {
         out.chars()
             .filter(|c| ('\u{2801}'..='\u{28ff}').contains(c))
             .count()
-            > 120,
+            > 100,
         "{}",
         out
     );
     assert!(!out.contains("\x1b[2K"), "{}", out);
+    assert!(!out.contains("Fixed pen"), "{}", out);
 }

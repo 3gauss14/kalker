@@ -48,35 +48,41 @@ fn frames_leave_time_to_follow_the_fourier_pen() {
     assert!(frames.len() >= 40);
     let first = &frames.first().unwrap().0;
     let last = &frames.last().unwrap().0;
-    assert!(first.contains("One path: circles -> joints -> pen"));
-    assert!(first.contains(": remaining vectors   + pen"));
+    assert!(first.contains("Fixed pen"));
+    assert!(first.contains("3 of 127 rotors"));
     assert!(first.contains('+'));
     assert!(!last.contains('+'));
     assert!(last.contains("128 Fourier terms"));
 }
 
 #[test]
-fn the_drawn_pen_is_the_tip_of_the_partial_chain_plus_remaining_terms() {
+fn the_pen_is_fixed_while_the_completed_stroke_scrolls() {
     let trace = signature();
-    let mut view = trace.view;
-    let guides = Construction::at(&trace, 417);
-    guides.include_circles(&mut view);
-    let view = view.with_margin();
-    let expected = trace
-        .terms
-        .iter()
-        .skip(1 + SHOWN)
-        .fold(guides.joints[SHOWN], |sum, term| {
-            sum.add(
-                term.coefficient
-                    .rotate(TAU * f64::from(term.frequency) * phase(417)),
-            )
-        });
-    assert!(guides.pen.distance(expected) < 1e-12);
+    let camera = Camera::fit(&trace);
+    let canvas = Canvas::new(INK_COLS, HEIGHT);
+    let anchor = canvas.pixel(camera.anchor).unwrap();
+    let mut previous = None;
+    for frame in 0..=STEPS {
+        let sample = frame_sample(frame);
+        let pen = trace.points[sample];
+        assert_eq!(canvas.pixel(camera.project(pen, pen)), Some(anchor));
+        for &p in &trace.points[..=sample] {
+            assert!(canvas.pixel(camera.project(p, pen)).is_some());
+        }
+        previous = Some(canvas.pixel(camera.project(trace.points[0], pen)).unwrap());
+    }
+    assert!(anchor.0 > previous.unwrap().0 + 50);
+}
 
-    let ink = Canvas::new(WIDTH, HEIGHT);
-    let mut layer = vec![' '; WIDTH * HEIGHT];
-    guides.draw(&ink, &mut layer, view);
-    let (px, py) = ink.pixel(expected, view.low, view.high).unwrap();
-    assert_eq!(layer[(py / 4) * WIDTH + px / 2], '+');
+#[test]
+fn rotor_hands_move_around_fixed_centers_at_their_fourier_phase() {
+    let trace = signature();
+    for rotor in Rotor::bank(&trace) {
+        let a = rotor.center.add(rotor.vector(0.0));
+        let b = rotor
+            .center
+            .add(rotor.vector(0.25 / f64::from(rotor.term.frequency)));
+        assert!(a.distance(b) > 1e-3);
+        assert!((a.distance(rotor.center) - b.distance(rotor.center)).abs() < 1e-12);
+    }
 }

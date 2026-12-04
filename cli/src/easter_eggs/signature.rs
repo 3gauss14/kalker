@@ -4,8 +4,10 @@ const SAMPLE_COUNT: usize = 512;
 const TRACE_POINTS: usize = 960;
 const TERMS: usize = 128;
 const HEIGHT: usize = 16;
-const WIDTH: usize = 60;
-const SHOWN: usize = 3;
+const INK_COLS: usize = 48;
+const ROTOR_COLS: usize = 11;
+const ROTORS: usize = 3;
+const STEPS: usize = 60;
 
 #[derive(Clone, Copy, Default)]
 struct Point {
@@ -207,6 +209,7 @@ fn evaluate(terms: &[Term], t: f64) -> Point {
     })
 }
 
+#[derive(Clone)]
 struct Canvas {
     cols: usize,
     rows: usize,
@@ -227,27 +230,24 @@ impl Canvas {
         self.cells[(y / 4) * self.cols + x / 2] |= MASK[y % 4][x % 2];
     }
 
-    fn pixel(&self, p: Point, low: Point, high: Point) -> Option<(usize, usize)> {
-        let x = (p.x - low.x) / (high.x - low.x);
-        let y = (high.y - p.y) / (high.y - low.y);
-        if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
-            Some((
-                (x * (2 * self.cols - 1) as f64).round() as usize,
-                (y * (4 * self.rows - 1) as f64).round() as usize,
-            ))
+    fn pixel(&self, p: Point) -> Option<(usize, usize)> {
+        let (x, y) = (p.x.round(), p.y.round());
+        if (0.0..(2 * self.cols) as f64).contains(&x) && (0.0..(4 * self.rows) as f64).contains(&y)
+        {
+            Some((x as usize, y as usize))
         } else {
             None
         }
     }
 
-    fn point(&mut self, p: Point, low: Point, high: Point) {
-        if let Some((x, y)) = self.pixel(p, low, high) {
+    fn point(&mut self, p: Point) {
+        if let Some((x, y)) = self.pixel(p) {
             self.dot(x, y);
         }
     }
 
-    fn mark(&self, layer: &mut [char], point: Point, view: View, symbol: char) {
-        if let Some((x, y)) = self.pixel(point, view.low, view.high) {
+    fn mark(&self, layer: &mut [char], point: Point, symbol: char) {
+        if let Some((x, y)) = self.pixel(point) {
             layer[(y / 4) * self.cols + x / 2] = symbol;
         }
     }
@@ -258,7 +258,7 @@ impl Canvas {
             .iter()
             .zip(&layer[start..start + self.cols])
             .map(|(&mask, &guide)| {
-                if mask == 0 || matches!(guide, 'o' | '+' | '*' | ':') {
+                if mask == 0 || matches!(guide, 'o' | '+') {
                     guide
                 } else {
                     char::from_u32(0x2800 + u32::from(mask)).unwrap()
@@ -268,167 +268,159 @@ impl Canvas {
     }
 }
 
-#[derive(Clone, Copy)]
-struct View {
-    low: Point,
-    high: Point,
-}
-
-impl View {
-    fn include(&mut self, p: Point) {
-        self.low = Point::new(self.low.x.min(p.x), self.low.y.min(p.y));
-        self.high = Point::new(self.high.x.max(p.x), self.high.y.max(p.y));
-    }
-
-    fn with_margin(self) -> Self {
-        let center = self.low.add(self.high).scale(0.5);
-        let half = self.high.sub(self.low).scale(0.53);
-        // Plotting cells are about twice as tall as they are wide.
-        let aspect = WIDTH as f64 / (2 * HEIGHT) as f64;
-        let half = Point::new(half.x.max(half.y * aspect), half.y.max(half.x / aspect));
-        Self {
-            low: center.sub(half),
-            high: center.add(half),
-        }
-    }
-}
-
 struct Signature {
     terms: Vec<Term>,
     points: Vec<Point>,
-    view: View,
 }
 
 fn phase(sample: usize) -> f64 {
     sample as f64 / (2 * TRACE_POINTS) as f64
 }
 
+fn frame_sample(frame: usize) -> usize {
+    TRACE_POINTS * frame / STEPS
+}
+
 fn signature() -> Signature {
     let terms = fourier(&sample_stroke(), 120, TERMS);
     // The first half-period writes the signature; the second retraces it.
-    let points: Vec<_> = (0..=TRACE_POINTS)
+    let points = (0..=TRACE_POINTS)
         .map(|sample| evaluate(&terms, phase(sample)))
         .collect();
-    let mut view = View {
-        low: points[0],
-        high: points[0],
-    };
-    for &p in &points {
-        view.include(p);
+    Signature { terms, points }
+}
+
+struct Camera {
+    anchor: Point,
+    scale: f64,
+}
+
+impl Camera {
+    fn fit(trace: &Signature) -> Self {
+        // Fit all translated frames once, not separately: this guarantees
+        // consistent scale and a motionless on-screen pen, even in loops.
+        let (mut left, mut right, mut vertical) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for frame in 0..=STEPS {
+            let at = frame_sample(frame);
+            let pen = trace.points[at];
+            for &p in &trace.points[..=at] {
+                let d = p.sub(pen);
+                left = left.min(d.x);
+                right = right.max(d.x);
+                vertical = vertical.max(d.y.abs());
+            }
+        }
+        let margin = 2.0;
+        let width = (2 * INK_COLS - 1) as f64 - 2.0 * margin;
+        let height = (4 * HEIGHT - 1) as f64 - 2.0 * margin;
+        let scale = (width / (right - left)).min(height / (2.0 * vertical));
+        let padding = (width - (right - left) * scale) / 2.0;
+        let anchor = Point::new(
+            (margin + padding - left * scale).round(),
+            ((4 * HEIGHT - 1) as f64 / 2.0).round(),
+        );
+        Self { anchor, scale }
     }
-    Signature {
-        terms,
-        points,
-        view,
+
+    fn project(&self, point: Point, pen: Point) -> Point {
+        let local = point.sub(pen).scale(self.scale);
+        self.anchor.add(Point::new(local.x, -local.y))
     }
 }
 
-struct Construction {
-    joints: [Point; SHOWN + 1],
-    pen: Point,
+struct Rotor {
+    term: Term,
+    center: Point,
+    scale: f64,
 }
 
-impl Construction {
-    fn at(trace: &Signature, sample: usize) -> Self {
-        // Start at the constant Fourier term, then attach the largest
-        // rotating vectors head to tail. The pen uses this same sample of
-        // the full Fourier sum, not a second animated time parameter.
-        let mut joints = [trace.terms[0].coefficient; SHOWN + 1];
-        for (i, term) in trace.terms[1..=SHOWN].iter().enumerate() {
-            let arrow = term
-                .coefficient
-                .rotate(TAU * f64::from(term.frequency) * phase(sample));
-            joints[i + 1] = joints[i].add(arrow);
-        }
-        Self {
-            joints,
-            pen: trace.points[sample],
+impl Rotor {
+    fn bank(trace: &Signature) -> Vec<Self> {
+        trace.terms[1..=ROTORS]
+            .iter()
+            .enumerate()
+            .map(|(i, &term)| Self {
+                term,
+                center: Point::new((ROTOR_COLS - 1) as f64, 10.0 + 21.0 * i as f64),
+                // Equal-size gauges show angular phase, not coefficient magnitude.
+                scale: 8.5 / term.coefficient.distance(Point::default()),
+            })
+            .collect()
+    }
+
+    fn vector(&self, t: f64) -> Point {
+        let v = self
+            .term
+            .coefficient
+            .rotate(TAU * f64::from(self.term.frequency) * t);
+        Point::new(v.x, -v.y).scale(self.scale)
+    }
+
+    fn ring(&self, canvas: &mut Canvas) {
+        let radius = self.vector(0.0).distance(Point::default());
+        for i in 0..160 {
+            let p = Point::new(radius, 0.0).rotate(TAU * i as f64 / 160.0);
+            canvas.point(self.center.add(p));
         }
     }
 
-    fn include_circles(&self, view: &mut View) {
-        for pair in self.joints.windows(2) {
-            let radius = pair[0].distance(pair[1]);
-            let delta = Point::new(radius, radius);
-            view.include(pair[0].sub(delta));
-            view.include(pair[0].add(delta));
+    fn hand(&self, t: f64, canvas: &mut Canvas, layer: &mut [char]) {
+        let v = self.vector(t);
+        for i in 0..=32 {
+            canvas.point(self.center.add(v.scale(i as f64 / 32.0)));
         }
-    }
-
-    fn draw(&self, canvas: &Canvas, layer: &mut [char], view: View) {
-        let mut mark = |p, symbol| canvas.mark(layer, p, view, symbol);
-
-        // A ring marks where each arrow may point. Its center is the
-        // previous arrow's tip, not a separate origin.
-        for pair in self.joints.windows(2) {
-            let radius = pair[0].distance(pair[1]);
-            for i in 0..192 {
-                let v = Point::new(radius, 0.0).rotate(TAU * i as f64 / 192.0);
-                mark(pair[0].add(v), '·');
-            }
-        }
-        for pair in self.joints.windows(2) {
-            for i in 0..=96 {
-                mark(
-                    pair[0].add(pair[1].sub(pair[0]).scale(i as f64 / 96.0)),
-                    '*',
-                );
-            }
-        }
-
-        // Combine the smaller arrows into one dotted segment ending at the
-        // true pen. Rendering every tiny ring would obscure the signature.
-        let tail = self.joints[SHOWN];
-        for i in 0..=96 {
-            mark(tail.add(self.pen.sub(tail).scale(i as f64 / 96.0)), ':');
-        }
-        for &joint in &self.joints {
-            mark(joint, 'o');
-        }
-        mark(self.pen, '+');
+        canvas.mark(layer, self.center.add(v), 'o');
     }
 }
 
 pub(super) fn frames() -> Vec<(String, u64)> {
-    const STEPS: usize = 48;
     let trace = signature();
-    let construction: Vec<_> = (0..=STEPS)
-        .map(|frame| Construction::at(&trace, TRACE_POINTS * frame / STEPS))
-        .collect();
-    // Keep a single viewport for both the geometry and the ink, so their
-    // positions match on every frame, including as the guides disappear.
-    let mut view = trace.view;
-    for frame in &construction {
-        frame.include_circles(&mut view);
+    let camera = Camera::fit(&trace);
+    let rotors = Rotor::bank(&trace);
+    let mut rings = Canvas::new(ROTOR_COLS, HEIGHT);
+    for rotor in &rotors {
+        rotor.ring(&mut rings);
     }
-    let view = view.with_margin();
-    let mut ink = Canvas::new(WIDTH, HEIGHT);
-    let mut last = 0;
-    construction
-        .iter()
-        .enumerate()
-        .map(|(frame, guides)| {
-            let end = 1 + TRACE_POINTS * frame / STEPS;
-            for &p in &trace.points[last..end] {
-                ink.point(p, view.low, view.high);
+    (0..=STEPS)
+        .map(|frame| {
+            let sample = frame_sample(frame);
+            let moving = frame < STEPS;
+            let pen = trace.points[sample];
+            let mut ink = Canvas::new(INK_COLS, HEIGHT);
+            let mut ink_layer = vec![' '; INK_COLS * HEIGHT];
+            let mut panel = rings.clone();
+            let mut panel_layer = vec![' '; ROTOR_COLS * HEIGHT];
+            for &p in &trace.points[..=sample] {
+                ink.point(camera.project(p, pen));
             }
-            last = end;
-            let mut layer = vec![' '; WIDTH * HEIGHT];
+            if moving {
+                ink.mark(&mut ink_layer, camera.anchor, '+');
+                for rotor in &rotors {
+                    rotor.hand(phase(sample), &mut panel, &mut panel_layer);
+                }
+            }
+
             let mut lines = Vec::with_capacity(HEIGHT + 3);
-            if frame < STEPS {
-                guides.draw(&ink, &mut layer, view);
-                lines.push("One path: circles -> joints -> pen".into());
+            lines.push(if moving {
+                format!("{:<width$} │ 3 rotors", "Fixed pen", width = INK_COLS)
             } else {
-                lines.push(String::new());
-            }
-            lines.extend((0..HEIGHT).map(|y| ink.row(y, &layer)));
-            lines.push(format!("vagabnd  /  {} Fourier terms", trace.terms.len()));
-            lines.push(if frame < STEPS {
-                "o joined arrows   : remaining vectors   + pen".into()
-            } else {
-                "The pen traces the sum of the rotating arrows.".into()
+                String::new()
             });
-            (lines.join("\n"), if frame == STEPS { 0 } else { 70 })
+            lines.extend((0..HEIGHT).map(|y| {
+                let art = ink.row(y, &ink_layer);
+                if moving {
+                    format!("{} │ {}", art, panel.row(y, &panel_layer))
+                } else {
+                    art
+                }
+            }));
+            lines.push(format!("vagabnd  /  {} Fourier terms", trace.terms.len()));
+            lines.push(if moving {
+                "3 of 127 rotors. Rings show phase; the sum drives the ink.".into()
+            } else {
+                " ".into()
+            });
+            (lines.join("\n"), if moving { 60 } else { 0 })
         })
         .collect()
 }
