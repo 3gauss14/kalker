@@ -21,7 +21,7 @@ fn hidden_commands_work_in_the_repl_without_ansi_animation() {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"ramanujan\neuler\nvagabnd\n")
+        .write_all(b":ramanujan\n:euler\nvagabnd\n")
         .unwrap();
     let result = child.wait_with_output().unwrap();
     let _ = std::fs::remove_dir_all(&app_dirs);

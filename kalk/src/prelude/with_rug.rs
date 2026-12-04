@@ -1,10 +1,16 @@
 pub mod special_funcs {
-    use crate::{as_number_or_return, errors::KalkError, float, prelude::KalkValue};
+    use crate::{errors::KalkError, float, kalk_value::KalkValue};
 
     pub fn factorial(x: KalkValue) -> Result<KalkValue, KalkError> {
-        let (real, _, unit) = as_number_or_return!(x);
-
-        Ok(KalkValue::Number((real + 1f64).gamma(), float!(0), unit))
+        let real = super::super::gamma_argument(x, true)?;
+        let result = (real + 1f64).gamma();
+        if result.is_finite() {
+            Ok(KalkValue::Number(result, float!(0), None))
+        } else {
+            Err(KalkError::EvaluationError(
+                "gamma result is outside the numeric range".into(),
+            ))
+        }
     }
 }
 
@@ -21,77 +27,19 @@ pub(crate) mod funcs {
     }
 
     pub fn gamma(x: KalkValue) -> Result<KalkValue, KalkError> {
-        let (real, _, unit) = as_number_or_return!(x);
-
-        Ok(KalkValue::Number(real.gamma(), float!(0), unit))
-    }
-
-    pub fn bitcmp(x: KalkValue) -> Result<KalkValue, KalkError> {
-        let (real, _, _) = as_number_or_return!(x);
-
-        Ok(KalkValue::from(
-            !real.to_i32_saturating().unwrap_or(i32::MAX),
-        ))
-    }
-
-    pub fn bitand(x: KalkValue, y: KalkValue) -> Result<KalkValue, KalkError> {
-        let (real, _, _) = as_number_or_return!(x);
-        let (real_rhs, _, _) = as_number_or_return!(y);
-
-        Ok(KalkValue::from(
-            real.to_i32_saturating().unwrap_or(i32::MAX)
-                & real_rhs.to_i32_saturating().unwrap_or(i32::MAX),
-        ))
-    }
-
-    pub fn bitor(x: KalkValue, y: KalkValue) -> Result<KalkValue, KalkError> {
-        let (real, _, _) = as_number_or_return!(x);
-        let (real_rhs, _, _) = as_number_or_return!(y);
-
-        Ok(KalkValue::from(
-            real.to_i32_saturating().unwrap_or(i32::MAX)
-                | real_rhs.to_i32_saturating().unwrap_or(i32::MAX),
-        ))
-    }
-
-    pub fn bitxor(x: KalkValue, y: KalkValue) -> Result<KalkValue, KalkError> {
-        let (real, _, _) = as_number_or_return!(x);
-        let (real_rhs, _, _) = as_number_or_return!(y);
-
-        Ok(KalkValue::from(
-            real.to_i32_saturating().unwrap_or(i32::MAX)
-                ^ real_rhs.to_i32_saturating().unwrap_or(i32::MAX),
-        ))
-    }
-
-    pub fn bitshift(x: KalkValue, y: KalkValue) -> Result<KalkValue, KalkError> {
-        let (real, _, _) = as_number_or_return!(x);
-        let (real_rhs, _, _) = as_number_or_return!(y);
-
-        let x = real.to_i32_saturating().unwrap_or(i32::MAX);
-        let y = real_rhs.to_i32_saturating().unwrap_or(i32::MAX);
-        if y < 0 {
-            Ok(KalkValue::from(x >> y.abs()))
+        let result = super::super::gamma_argument(x, false)?.gamma();
+        if result.is_finite() {
+            Ok(KalkValue::Number(result, float!(0), None))
         } else {
-            Ok(KalkValue::from(x << y))
+            Err(KalkError::EvaluationError(
+                "gamma result is outside the numeric range".into(),
+            ))
         }
     }
 
     pub fn hypot(x: KalkValue, y: KalkValue) -> Result<KalkValue, KalkError> {
-        let is_complex = x.has_imaginary() || y.has_imaginary();
-        let (real, imaginary, unit) = as_number_or_return!(x);
-        let (real_rhs, imaginary_rhs, unit_rhs) = as_number_or_return!(y);
-        if is_complex {
-            let abs_x = abs(KalkValue::Number(real, imaginary, unit))?;
-            let abs_y = abs(KalkValue::Number(real_rhs, imaginary_rhs, unit_rhs))?;
-            crate::prelude::funcs::sqrt(
-                abs_x
-                    .clone()
-                    .mul_without_unit(&abs_x)?
-                    .add_without_unit(&abs_y.clone().mul_without_unit(&abs_y)?)?,
-            )
-        } else {
-            Ok(KalkValue::Number(real.hypot(&real_rhs), float!(0), unit))
-        }
+        let (a, _, unit) = as_number_or_return!(abs(x)?);
+        let (b, _, _) = as_number_or_return!(abs(y)?);
+        Ok(KalkValue::Number(a.hypot(&b), float!(0), unit))
     }
 }

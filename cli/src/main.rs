@@ -4,10 +4,8 @@ mod repl;
 
 use kalk::kalk_value::ScientificNotationFormat;
 use kalk::parser;
-use seahorse::{App, Context, Flag, FlagType};
-use std::env;
-use std::fs::File;
-use std::io::Read;
+use seahorse::{error::FlagError, App, Context, Flag, FlagType};
+use std::{convert::TryFrom, env, fs};
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -23,7 +21,7 @@ fn main() {
         )
         .flag(
             Flag::new("precision", FlagType::Int)
-                .description("Specify number precision")
+                .description("Set arithmetic precision in bits (use --raw to display all computed digits)")
                 .alias("p"),
         )
         .flag(
@@ -45,7 +43,7 @@ fn main() {
         )
         .flag(
             Flag::new("raw", FlagType::Bool)
-                .description("Only print a single number as the result, nothing else.")
+                .description("Print the full-precision result without pretty or engineering formatting.")
                 .alias("r")
         );
 
@@ -56,39 +54,45 @@ fn default_action(context: &Context) {
     #[cfg(windows)]
     ansi_term::enable_ansi_support().unwrap_or_default();
 
-    let angle_unit = if let Ok(angle_unit) = context.string_flag("angle-unit") {
-        match angle_unit.as_ref() {
-            "rad" | "deg" => angle_unit,
-            _ => {
-                output::print_err("Invalid angle unit. Expected 'rad' or 'deg'.");
-                std::process::exit(1);
-            }
-        }
-    } else {
-        get_env_angle_unit()
+    let angle_unit = match context.string_flag("angle-unit") {
+        Ok(unit) => unit,
+        Err(FlagError::NotFound) => env::var("ANGLE_UNIT").unwrap_or_else(|_| "rad".into()),
+        Err(_) => fail("Invalid angle unit. Expected 'rad' or 'deg'."),
     };
+    if angle_unit != "rad" && angle_unit != "deg" {
+        fail("Invalid angle unit. Expected 'rad' or 'deg'.");
+    }
     let mut parser_context = parser::Context::new()
         .set_angle_unit(&angle_unit)
         .set_timeout(None);
-    let precision = context
-        .int_flag("precision")
-        .unwrap_or(output::DEFAULT_PRECISION as isize) as u32;
+    let precision = positive_option(context, "precision").unwrap_or(output::DEFAULT_PRECISION);
+    if precision > 1_000_000 {
+        fail("Precision must not exceed 1000000 bits.");
+    }
     let format = if context.bool_flag("eng") {
         ScientificNotationFormat::Engineering
     } else {
         ScientificNotationFormat::Normal
     };
 
-    if let Ok(max_recursion_depth) = context.int_flag("max-recursion-depth") {
-        parser_context = parser_context.set_max_recursion_depth(max_recursion_depth as u32);
+    if let Some(max_recursion_depth) = positive_option(context, "max-recursion-depth") {
+        parser_context = parser_context.set_max_recursion_depth(max_recursion_depth);
     }
 
     if let Some(input_file_path) = get_input_file_by_name("default") {
-        load_input_file(&input_file_path, precision, &mut parser_context);
+        if let Err(error) = load_input_file(&input_file_path, precision, &mut parser_context) {
+            fail(&error);
+        }
     }
 
-    if let Ok(input_file_path) = context.string_flag("input-file") {
-        load_input_file(&input_file_path, precision, &mut parser_context);
+    match context.string_flag("input-file") {
+        Ok(path) => {
+            if let Err(error) = load_input_file(&path, precision, &mut parser_context) {
+                fail(&error);
+            }
+        }
+        Err(FlagError::NotFound) => {}
+        Err(_) => fail("--input-file requires a path."),
     }
 
     if context.args.is_empty() {
@@ -98,19 +102,21 @@ fn default_action(context: &Context) {
             precision,
             format,
             context.bool_flag("no-leading-eq"),
-            context.bool_flag("raw")
+            context.bool_flag("raw"),
         );
     } else {
         // Direct output
-        output::eval(
+        if let Err(error) = output::eval(
             &mut parser_context,
             &context.args.join(" "),
             precision,
             10u8,
             format,
             context.bool_flag("no-leading-eq"),
-            context.bool_flag("raw")
-        );
+            context.bool_flag("raw"),
+        ) {
+            fail(&error);
+        }
     }
 }
 
@@ -127,24 +133,29 @@ pub(crate) fn get_input_file_by_name(name: &str) -> Option<String> {
     }
 }
 
-pub fn load_input_file(file_name: &str, precision: u32, parser_context: &mut parser::Context) {
-    let mut file_content = String::new();
-    File::open(file_name)
-        .expect("Couldn't find file.")
-        .read_to_string(&mut file_content)
-        .expect("Failed to read input file.");
+pub fn load_input_file(
+    file_name: &str,
+    precision: u32,
+    parser_context: &mut parser::Context,
+) -> Result<(), String> {
+    let content = fs::read_to_string(file_name).map_err(|error| format!("{file_name}: {error}"))?;
+    parser::eval(parser_context, &content, precision)
+        .map(|_| ())
+        .map_err(|error| format!("{file_name}: {error}"))
+}
 
-    // Parse the input file content, resulting in the symbol table being filled out.
-    // Output is not needed here.
-    if let Err(error) = parser::eval(parser_context, &file_content, precision) {
-        eprintln!("{}", error);
+fn positive_option(context: &Context, name: &str) -> Option<u32> {
+    match context.int_flag(name) {
+        Ok(value) => match u32::try_from(value) {
+            Ok(value) if value > 0 => Some(value),
+            _ => fail(&format!("--{name} requires a positive integer.")),
+        },
+        Err(FlagError::NotFound) => None,
+        Err(_) => fail(&format!("--{name} requires a positive integer.")),
     }
 }
 
-fn get_env_angle_unit() -> String {
-    if let Ok(angle_unit_var) = env::var("ANGLE_UNIT") {
-        angle_unit_var
-    } else {
-        String::from("rad")
-    }
+fn fail(error: &str) -> ! {
+    output::print_err(error);
+    std::process::exit(1)
 }

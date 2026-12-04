@@ -12,7 +12,7 @@ lazy_static! {
         let mut m = HashMap::new();
         m.insert("cos", "acos");
         m.insert("csc", "acsc");
-        m.insert("csch", "csch");
+        m.insert("csch", "acsch");
         m.insert("cosh", "acosh");
         m.insert("cot", "acot");
         m.insert("coth", "acoth");
@@ -72,12 +72,18 @@ fn invert(
         Expr::Binary(left, op, right) => {
             invert_binary(target_expr, symbol_table, left, op, right, unknown_var)
         }
-        Expr::Unary(op, expr) => invert_unary(target_expr, op, expr),
+        Expr::Unary(TokenKind::Minus, expr) => invert(
+            Expr::Unary(TokenKind::Minus, Box::new(target_expr)),
+            symbol_table,
+            expr,
+            unknown_var,
+        ),
+        Expr::Unary(_, _) => Err(KalkError::UnableToInvert(String::from("Unary operator"))),
         Expr::Unit(identifier, expr) => {
             invert_unit(target_expr, symbol_table, identifier, expr, unknown_var)
         }
         Expr::Var(identifier) => invert_var(target_expr, symbol_table, identifier, unknown_var),
-        Expr::Group(expr) => Ok((target_expr, *expr.clone())),
+        Expr::Group(expr) => invert(target_expr, symbol_table, expr, unknown_var),
         Expr::FnCall(identifier, arguments) => invert_fn_call(
             target_expr,
             symbol_table,
@@ -94,7 +100,9 @@ fn invert(
             Err(KalkError::UnableToInvert(String::from("Comprehension")))
         }
         Expr::Equation(_, _, _) => Err(KalkError::UnableToInvert(String::from("Equation"))),
-        Expr::EquationSystem(_, _) => Err(KalkError::UnableToInvert(String::from("Equation System"))),
+        Expr::EquationSystem(_, _) => {
+            Err(KalkError::UnableToInvert(String::from("Equation System")))
+        }
         Expr::Preevaluated(_) => Err(KalkError::UnableToInvert(String::from("Equation"))),
     }
 }
@@ -107,144 +115,33 @@ fn invert_binary(
     right: &Expr,
     unknown_var: &str,
 ) -> Result<(Expr, Expr), KalkError> {
-    let op_inv = match op {
-        TokenKind::Plus => TokenKind::Minus,
-        TokenKind::Minus => {
-            // Eg. a-(b+c)
-            // Multiply "-1" into the group, resulting in it becoming a normal expression. Then invert it normally.
-            if let Expr::Group(inside_group) = right {
-                return invert_binary(
-                    target_expr,
-                    symbol_table,
-                    left,
-                    &TokenKind::Plus,
-                    &multiply_into(&Expr::Literal(crate::float!(-1f64)), inside_group)?,
-                    unknown_var,
-                );
-            }
+    let on_left = contains_var(symbol_table, left, unknown_var);
+    let on_right = contains_var(symbol_table, right, unknown_var);
+    let binary = |a, op, b| Expr::Binary(Box::new(a), op, Box::new(b));
+    let call = |name, args| Expr::FnCall(Identifier::from_full_name(name), args);
 
-            TokenKind::Plus
-        }
-        TokenKind::Star => {
-            // If the left expression is a group, multiply the right expression into it, dissolving the group.
-            // It can then be inverted normally.
-            if let Expr::Group(inside_group) = left {
-                return invert(
-                    target_expr,
-                    symbol_table,
-                    &multiply_into(right, inside_group)?,
-                    unknown_var,
-                );
-            }
-
-            // Same as above but left/right switched.
-            if let Expr::Group(inside_group) = right {
-                return invert(
-                    target_expr,
-                    symbol_table,
-                    &multiply_into(left, inside_group)?,
-                    unknown_var,
-                );
-            }
-
-            TokenKind::Slash
-        }
-        TokenKind::Slash => {
-            // Eg. (a+b)/c
-            // Just dissolve the group. Nothing more needs to be done mathematically.
-            if let Expr::Group(inside_group) = left {
-                return invert(
-                    target_expr,
-                    symbol_table,
-                    &Expr::Binary(inside_group.clone(), *op, Box::new(right.clone())),
-                    unknown_var,
-                );
-            }
-
-            // Eg. a/(b+c)
-            // Same as above.
-            if let Expr::Group(inside_group) = right {
-                return invert(
-                    target_expr,
-                    symbol_table,
-                    &Expr::Binary(Box::new(left.clone()), *op, inside_group.clone()),
-                    unknown_var,
-                );
-            }
-
-            TokenKind::Star
-        }
-        TokenKind::Power => {
-            return if contains_var(symbol_table, left, unknown_var) {
-                invert(
-                    Expr::FnCall(
-                        Identifier::from_full_name("root"),
-                        vec![target_expr, right.clone()],
-                    ),
-                    symbol_table,
-                    right,
-                    unknown_var,
-                )
-            } else {
-                invert(
-                    Expr::FnCall(
-                        Identifier::from_full_name("log"),
-                        vec![target_expr, left.clone()],
-                    ),
-                    symbol_table,
-                    right,
-                    unknown_var,
-                )
-            };
-        }
-        _ => return Err(KalkError::UnableToInvert(String::new())),
+    // Invert the operation at this node, then recurse into the one unknown operand.
+    // In particular, a / x = t gives x = a / t, not x = t * a.
+    let (next_target, next_expr) = match (op, on_left, on_right) {
+        (TokenKind::Plus, true, false) => (binary(target_expr, TokenKind::Minus, right.clone()), left),
+        (TokenKind::Plus, false, true) => (binary(target_expr, TokenKind::Minus, left.clone()), right),
+        (TokenKind::Minus, true, false) => (binary(target_expr, TokenKind::Plus, right.clone()), left),
+        (TokenKind::Minus, false, true) => (binary(left.clone(), TokenKind::Minus, target_expr), right),
+        (TokenKind::Star, true, false) => (binary(target_expr, TokenKind::Slash, right.clone()), left),
+        (TokenKind::Star, false, true) => (binary(target_expr, TokenKind::Slash, left.clone()), right),
+        (TokenKind::Slash, true, false) => (binary(target_expr, TokenKind::Star, right.clone()), left),
+        (TokenKind::Slash, false, true) => (binary(left.clone(), TokenKind::Slash, target_expr), right),
+        (TokenKind::Power, true, false) => (call("root", vec![target_expr, right.clone()]), left),
+        (TokenKind::Power, false, true) => (call("log", vec![target_expr, left.clone()]), right),
+        (_, true, true) => return Err(KalkError::UnableToInvert(String::from(
+            "Expressions with the unknown on both sides of an operation; try simplifying the expression",
+        ))),
+        (_, false, false) => return Err(KalkError::UnableToInvert(String::from(
+            "Expression does not contain the unknown variable",
+        ))),
+        _ => return Err(KalkError::UnableToInvert(String::from("Binary operator"))),
     };
-
-    // If the left expression contains the unit, invert the right one instead,
-    // since the unit should not be moved.
-    if contains_var(symbol_table, left, unknown_var) {
-        // But if the right expression *also* contains the unit,
-        // throw an error, since it can't handle this yet.
-        if contains_var(symbol_table, right, unknown_var) {
-            return Err(KalkError::UnableToInvert(String::from(
-                "Expressions with several instances of an unknown variable (this might be supported in the future). Try simplifying the expression.",
-            )));
-        }
-
-        return invert(
-            Expr::Binary(Box::new(target_expr), op_inv, Box::new(right.clone())),
-            symbol_table,
-            left,
-            unknown_var,
-        );
-    }
-
-    // Otherwise, invert the left side.
-    let final_target_expr = Expr::Binary(Box::new(target_expr), op_inv, Box::new(left.clone()));
-    invert(
-        // Eg. 2-a
-        // If the operator is minus (and the left expression is being inverted),
-        // make the target expression negative to keep balance.
-        if let TokenKind::Minus = op {
-            Expr::Unary(TokenKind::Minus, Box::new(final_target_expr))
-        } else {
-            final_target_expr
-        },
-        symbol_table,
-        right, // Then invert the right expression.
-        unknown_var,
-    )
-}
-
-fn invert_unary(target_expr: Expr, op: &TokenKind, expr: &Expr) -> Result<(Expr, Expr), KalkError> {
-    match op {
-        TokenKind::Minus => Ok((
-            // Make the target expression negative
-            Expr::Unary(TokenKind::Minus, Box::new(target_expr)),
-            expr.clone(), // And then continue inverting the inner-expression.
-        )),
-        _ => Err(KalkError::UnableToInvert(String::new())),
-    }
+    invert(next_target, symbol_table, next_expr, unknown_var)
 }
 
 fn invert_unit(
@@ -351,17 +248,40 @@ fn invert_fn_call(
         ));
     }
 
-    // Make the parameters usable as variables inside the function.
-    let mut parameters_iter = parameters.iter();
-    for argument in arguments {
-        symbol_table.insert(Stmt::VarDecl(
-            Identifier::from_full_name(parameters_iter.next().unwrap()),
-            Box::new(argument.clone()),
-        ));
-    }
+    // Substitute the actual arguments before inverting. Temporary parameter
+    // bindings would leak and could remain in the returned inverse expression.
+    let args: HashMap<_, _> = parameters
+        .iter()
+        .map(String::as_str)
+        .zip(arguments)
+        .collect();
+    invert(
+        target_expr,
+        symbol_table,
+        &substitute_arguments(*body, &args)?,
+        unknown_var,
+    )
+}
 
-    // Invert everything in the function body.
-    invert(target_expr, symbol_table, &body, unknown_var)
+fn substitute_arguments(expr: Expr, args: &HashMap<&str, &Expr>) -> Result<Expr, KalkError> {
+    let sub = |expr| substitute_arguments(expr, args);
+    Ok(match expr {
+        Expr::Var(identifier) => args
+            .get(identifier.full_name.as_str())
+            .map(|&expr| expr.clone())
+            .unwrap_or(Expr::Var(identifier)),
+        Expr::Binary(left, op, right) => {
+            Expr::Binary(Box::new(sub(*left)?), op, Box::new(sub(*right)?))
+        }
+        Expr::Unary(op, expr) => Expr::Unary(op, Box::new(sub(*expr)?)),
+        Expr::Group(expr) => Expr::Group(Box::new(sub(*expr)?)),
+        Expr::Unit(unit, expr) => Expr::Unit(unit, Box::new(sub(*expr)?)),
+        Expr::FnCall(name, exprs) => {
+            Expr::FnCall(name, exprs.into_iter().map(sub).collect::<Result<_, _>>()?)
+        }
+        Expr::Literal(_) | Expr::Boolean(_) | Expr::Preevaluated(_) => expr,
+        _ => return Err(KalkError::UnableToInvert(String::from("Function body"))),
+    })
 }
 
 pub fn contains_var(symbol_table: &SymbolTable, expr: &Expr, var_name: &str) -> bool {
@@ -406,37 +326,6 @@ pub fn contains_var(symbol_table: &SymbolTable, expr: &Expr, var_name: &str) -> 
         Expr::Equation(_, _, _) => false,
         Expr::EquationSystem(_, _) => false,
         Expr::Preevaluated(_) => false,
-    }
-}
-
-/// Multiply an expression into a group.
-fn multiply_into(expr: &Expr, base_expr: &Expr) -> Result<Expr, KalkError> {
-    match base_expr {
-        Expr::Binary(left, op, right) => match op {
-            // If + or -, multiply the expression with each term.
-            TokenKind::Plus | TokenKind::Minus => Ok(Expr::Binary(
-                Box::new(multiply_into(expr, left)?),
-                *op,
-                Box::new(multiply_into(expr, right)?),
-            )),
-            // If * or /, only multiply with the first factor.
-            TokenKind::Star | TokenKind::Slash => Ok(Expr::Binary(
-                Box::new(multiply_into(expr, left)?),
-                *op,
-                right.clone(),
-            )),
-            _ => Err(KalkError::UnableToInvert(String::new())),
-        },
-        // If it's a literal, just multiply them together.
-        Expr::Literal(_) | Expr::Var(_) => Ok(Expr::Binary(
-            Box::new(expr.clone()),
-            TokenKind::Star,
-            Box::new(base_expr.clone()),
-        )),
-        Expr::Group(_) => Err(KalkError::UnableToInvert(String::from(
-            "Parenthesis multiplied with parenthesis (this should be possible in the future).",
-        ))),
-        _ => Err(KalkError::UnableToInvert(String::new())),
     }
 }
 
@@ -494,7 +383,7 @@ mod tests {
         );
         assert_eq!(
             rsub.invert(&mut symbol_table, DECL_UNIT).unwrap(),
-            *unary(Minus, binary(decl_unit(), Plus, f64_to_float_literal(1f64)))
+            *binary(f64_to_float_literal(1f64), Minus, decl_unit())
         );
         assert_eq!(
             rmul.invert(&mut symbol_table, DECL_UNIT).unwrap(),
@@ -502,7 +391,7 @@ mod tests {
         );
         assert_eq!(
             rdiv.invert(&mut symbol_table, DECL_UNIT).unwrap(),
-            *binary(decl_unit(), Star, f64_to_float_literal(1f64))
+            *binary(f64_to_float_literal(1f64), Slash, decl_unit())
         );
     }
 
@@ -518,10 +407,16 @@ mod tests {
     #[test]
     #[wasm_bindgen_test]
     fn test_fn_call() {
-        let call_with_literal = binary(fn_call("f", vec![*f64_to_float_literal(2f64)]), Plus, decl_unit());
+        let call_with_literal = binary(
+            fn_call("f", vec![*f64_to_float_literal(2f64)]),
+            Plus,
+            decl_unit(),
+        );
         let call_with_decl_unit = fn_call("f", vec![*decl_unit()]);
-        let call_with_decl_unit_and_literal =
-            fn_call("f", vec![*binary(decl_unit(), Plus, f64_to_float_literal(2f64))]);
+        let call_with_decl_unit_and_literal = fn_call(
+            "f",
+            vec![*binary(decl_unit(), Plus, f64_to_float_literal(2f64))],
+        );
         let decl = fn_decl(
             "f",
             vec![String::from("x")],
@@ -534,7 +429,11 @@ mod tests {
             call_with_literal
                 .invert(&mut symbol_table, DECL_UNIT)
                 .unwrap(),
-            *binary(decl_unit(), Minus, fn_call("f", vec![*f64_to_float_literal(2f64)])),
+            *binary(
+                decl_unit(),
+                Minus,
+                fn_call("f", vec![*f64_to_float_literal(2f64)])
+            ),
         );
         assert_eq!(
             call_with_decl_unit
@@ -589,72 +488,42 @@ mod tests {
         );
 
         let mut symbol_table = SymbolTable::new();
-        assert_eq!(
-            group_x.invert(&mut symbol_table, DECL_UNIT).unwrap(),
-            *binary(
+        let divide_by_two = || binary(decl_unit(), Slash, f64_to_float_literal(2.0));
+        for (expr, expected) in [
+            (
+                group_x,
+                binary(divide_by_two(), Minus, f64_to_float_literal(3.0)),
+            ),
+            (
+                group_unary_minus,
                 binary(
-                    decl_unit(),
+                    binary(f64_to_float_literal(2.0), Minus, decl_unit()),
                     Minus,
-                    binary(f64_to_float_literal(2f64), Star, f64_to_float_literal(3f64))
+                    f64_to_float_literal(3.0),
                 ),
-                Slash,
-                f64_to_float_literal(2f64)
-            )
-        );
-        assert_eq!(
-            group_unary_minus
-                .invert(&mut symbol_table, DECL_UNIT)
-                .unwrap(),
-            *binary(
-                binary(
-                    binary(decl_unit(), Minus, f64_to_float_literal(2f64)),
-                    Minus,
-                    binary(f64_to_float_literal(-1f64), Star, f64_to_float_literal(3f64))
-                ),
-                Slash,
-                f64_to_float_literal(-1f64)
-            )
-        );
-        assert_eq!(
-            x_group_add.invert(&mut symbol_table, DECL_UNIT).unwrap(),
-            *binary(
-                binary(
-                    decl_unit(),
-                    Minus,
-                    binary(f64_to_float_literal(2f64), Star, f64_to_float_literal(3f64))
-                ),
-                Slash,
-                f64_to_float_literal(2f64)
-            )
-        );
-        assert_eq!(
-            x_group_sub.invert(&mut symbol_table, DECL_UNIT).unwrap(),
-            *binary(
-                binary(
-                    decl_unit(),
-                    Plus,
-                    binary(f64_to_float_literal(2f64), Star, f64_to_float_literal(3f64))
-                ),
-                Slash,
-                f64_to_float_literal(2f64)
-            )
-        );
-        assert_eq!(
-            x_group_mul.invert(&mut symbol_table, DECL_UNIT).unwrap(),
-            *binary(
-                binary(decl_unit(), Slash, f64_to_float_literal(3f64)),
-                Slash,
-                f64_to_float_literal(2f64)
-            )
-        );
-        assert_eq!(
-            x_group_div.invert(&mut symbol_table, DECL_UNIT).unwrap(),
-            *binary(
-                binary(decl_unit(), Star, f64_to_float_literal(3f64)),
-                Slash,
-                f64_to_float_literal(2f64)
-            )
-        );
+            ),
+            (
+                x_group_add,
+                binary(divide_by_two(), Minus, f64_to_float_literal(3.0)),
+            ),
+            (
+                x_group_sub,
+                binary(divide_by_two(), Plus, f64_to_float_literal(3.0)),
+            ),
+            (
+                x_group_mul,
+                binary(divide_by_two(), Slash, f64_to_float_literal(3.0)),
+            ),
+            (
+                x_group_div,
+                binary(divide_by_two(), Star, f64_to_float_literal(3.0)),
+            ),
+        ] {
+            assert_eq!(
+                expr.invert(&mut symbol_table, DECL_UNIT).unwrap(),
+                *expected
+            );
+        }
     }
 
     #[test]

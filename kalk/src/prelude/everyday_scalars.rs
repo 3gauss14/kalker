@@ -59,6 +59,10 @@ pub(super) fn roundto(x: KalkValue, digits: KalkValue) -> Result<KalkValue, Kalk
     let x = real(x)?;
     let digits = signed_integer(digits, -15, 15)?;
     let scale = float!(10_i64.pow(digits.unsigned_abs() as u32));
+    if digits >= 0 && x.clone().fract() == 0.0 {
+        // Multiplication followed by division can otherwise change exact integers.
+        return number(x);
+    }
     if digits < 0 {
         return number((x / scale.clone()).round() * scale);
     }
@@ -83,7 +87,22 @@ pub(super) fn lerp(a: KalkValue, b: KalkValue, t: KalkValue) -> Result<KalkValue
         // The difference may overflow even though a convex combination is finite.
         return number(a * (float!(1) - t.clone()) + b * t);
     }
-    number(a.clone() + (b - a) * t)
+    let direct = a.clone() + (b.clone() - a.clone()) * t.clone();
+    if direct.is_finite() {
+        return number(direct);
+    }
+    let scale = if a.clone().abs() > b.clone().abs() {
+        a.clone().abs()
+    } else {
+        b.clone().abs()
+    };
+    let a = a / scale.clone();
+    let b = b / scale.clone();
+    #[cfg(not(feature = "rug"))]
+    let value = (b - a).mul_add(t, a);
+    #[cfg(feature = "rug")]
+    let value = (b - a.clone()) * t + a;
+    number(value * scale)
 }
 
 pub(super) fn rat(x: KalkValue, maxden: KalkValue) -> Result<KalkValue, KalkError> {
@@ -94,6 +113,13 @@ pub(super) fn rat(x: KalkValue, maxden: KalkValue) -> Result<KalkValue, KalkErro
         return Err(KalkError::Expected("abs(x) <= 2^53 - 1".into()));
     }
     let limit = i128::from(signed_integer(maxden, 1, 1_000_000)?);
+    // Avoid constructing an enormous rational denominator for tiny MPFR values.
+    if x < 0.25 / limit as f64 {
+        return Ok(KalkValue::Vector(vec![
+            KalkValue::from(0),
+            KalkValue::from(1),
+        ]));
+    }
     let (mut p0, mut q0, mut p1, mut q1) = (0_i128, 1_i128, 1_i128, 0_i128);
     let mut z = x.clone();
     let (p, q) = loop {
@@ -138,11 +164,54 @@ fn best_boundary(
     // are the two candidates for the closest fraction.
     let k = (limit - q0) / q1;
     let (p, q) = (p0 + k * p1, q0 + k * q1);
-    let error = |p: i128, q: i128| ((x.clone() * float!(q) - float!(p)).abs()) / float!(q);
-    let (e, e1) = (error(p, q), error(p1, q1));
-    if e < e1 || (e == e1 && (q, p) < (q1, p1)) {
+    use std::cmp::Ordering::*;
+    let midpoint_numerator = p * q1 + p1 * q;
+    let midpoint_denominator = 2 * q * q1;
+    let below = p * q1 < p1 * q;
+    let side = compare_with_fraction(x, midpoint_numerator, midpoint_denominator);
+    if (side == Less && below)
+        || (side == Greater && !below)
+        || (side == Equal && (q, p) < (q1, p1))
+    {
         (p, q)
     } else {
         (p1, q1)
+    }
+}
+
+#[cfg(feature = "rug")]
+fn compare_with_fraction(x: &KalkFloat, p: i128, q: i128) -> std::cmp::Ordering {
+    x.to_rational()
+        .expect("finite input")
+        .cmp(&rug::Rational::from((p, q)))
+}
+
+#[cfg(not(feature = "rug"))]
+fn compare_with_fraction(x: &KalkFloat, p: i128, q: i128) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let bits = x.to_bits();
+    let biased = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = bits & ((1_u64 << 52) - 1);
+    let (mantissa, exponent) = if biased == 0 {
+        (fraction, -1074)
+    } else {
+        (fraction | (1 << 52), biased - 1075)
+    };
+    let left = u128::from(mantissa) * q as u128;
+    let right = p as u128;
+    let shifted_compare = |a: u128, b: u128, shift: u32| {
+        if a == 0 {
+            return a.cmp(&b);
+        }
+        if shift >= a.leading_zeros() + 1 {
+            Ordering::Greater
+        } else {
+            (a << shift).cmp(&b)
+        }
+    };
+    if exponent >= 0 {
+        shifted_compare(left, right, exponent as u32)
+    } else {
+        shifted_compare(right, left, (-exponent) as u32).reverse()
     }
 }

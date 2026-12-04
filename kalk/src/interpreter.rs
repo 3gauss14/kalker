@@ -5,10 +5,11 @@ use crate::errors::KalkError;
 use crate::kalk_value::KalkFloat;
 use crate::kalk_value::KalkValue;
 use crate::lexer::TokenKind;
+use crate::numerical;
 use crate::parser::DECL_UNIT;
 use crate::symbol_table::SymbolTable;
-use crate::{as_number_or_zero, numerical};
 use crate::{float, prelude};
+use std::convert::TryFrom;
 
 mod quadrature;
 
@@ -87,24 +88,20 @@ impl<'a> Context<'a> {
             let num = eval_stmt(self, stmt)?;
 
             // Insert the last value into the `ans` variable.
-            self.symbol_table.set(if num.has_unit() {
-                Stmt::VarDecl(
-                    Identifier::from_full_name("ans"),
-                    Box::new(Expr::Unit(
-                        num.get_unit().unwrap().to_string(),
-                        Box::new(crate::ast::build_literal_ast(&num)),
-                    )),
-                )
-            } else {
-                Stmt::VarDecl(
-                    Identifier::from_full_name("ans"),
-                    Box::new(crate::ast::build_literal_ast(&num)),
-                )
-            });
+            self.symbol_table.set(Stmt::VarDecl(
+                Identifier::from_full_name("ans"),
+                Box::new(Expr::Preevaluated(num.clone())),
+            ));
 
             if i == statements.len() - 1 {
-                if let Stmt::Expr(_) = stmt {
-                    if let Some(ref vars) = self.equation_system_vars {
+                if let Stmt::Expr(expr) = stmt {
+                    let mut top = expr.as_ref();
+                    while let Expr::Group(inner) = top {
+                        top = inner.as_ref();
+                    }
+                    if let (Expr::EquationSystem(_, _), Some(vars)) =
+                        (top, &self.equation_system_vars)
+                    {
                         let eq_var = if vars.len() == 1 {
                             vars.first().cloned()
                         } else {
@@ -122,7 +119,11 @@ impl<'a> Context<'a> {
                         num,
                         10,
                         self.is_approximation,
-                        self.equation_variable.clone(),
+                        if matches!(top, Expr::Equation(_, _, _)) {
+                            self.equation_variable.clone()
+                        } else {
+                            None
+                        },
                         vec![],
                     )));
                 }
@@ -199,7 +200,18 @@ pub(crate) fn eval_expr(
             context, left, conditions, vars,
         )?)),
         Expr::Equation(left, right, identifier) => eval_equation(context, left, right, identifier),
-        Expr::EquationSystem(equations, variables) => eval_equation_system(context, equations.clone(), variables.clone()),
+        Expr::EquationSystem(equations, variables) => {
+            eval_equation_system(context, equations.clone(), variables.clone())
+        }
+        Expr::Preevaluated(KalkValue::Number(real, imaginary, value_unit))
+            if unit.is_some() && value_unit.is_none() =>
+        {
+            Ok(KalkValue::Number(
+                real.clone(),
+                imaginary.clone(),
+                unit.cloned(),
+            ))
+        }
         Expr::Preevaluated(value) => Ok(value.clone()),
     }
 }
@@ -212,27 +224,37 @@ fn eval_binary_expr(
     unit: Option<&String>,
 ) -> Result<KalkValue, KalkError> {
     if let TokenKind::ToKeyword = op {
-        // TODO: When the unit conversion function takes a Float instead of Expr,
-        // move this to the match statement further down.
         if let Expr::Var(right_unit) = right_expr {
-            let left_unit = eval_expr(context, left_expr, None)?.get_unit().cloned();
+            let left = eval_expr(context, left_expr, None)?;
+            let KalkValue::Number(real, imaginary, Some(from)) = left else {
+                return Err(KalkError::InvalidUnit);
+            };
+            let to = &right_unit.full_name;
+            if &from == to {
+                return Ok(KalkValue::Number(real, imaginary, Some(from)));
+            }
             return convert_unit(
                 context,
-                left_expr,
-                left_unit.as_ref(),
-                Some(&right_unit.full_name),
+                &Expr::Preevaluated(KalkValue::Number(real, imaginary, None)),
+                Some(&from),
+                Some(to),
             );
-            // TODO: Avoid evaluating this twice.
         }
+        return Err(KalkError::InvalidUnit);
     }
 
     let left = eval_expr(context, left_expr, None)?;
+    if matches!(
+        (op, &left),
+        (TokenKind::And, KalkValue::Boolean(false)) | (TokenKind::Or, KalkValue::Boolean(true))
+    ) {
+        return Ok(left);
+    }
     let mut right = eval_expr(context, right_expr, None)?;
-    if let Expr::Unary(TokenKind::Percent, _) = right_expr {
+    if matches!(op, TokenKind::Plus | TokenKind::Minus)
+        && matches!(right_expr, Expr::Unary(TokenKind::Percent, _))
+    {
         right = right.mul(context, left.clone())?;
-        if let TokenKind::Star = op {
-            return Ok(right);
-        }
     }
 
     let result = match op {
@@ -278,7 +300,7 @@ fn eval_unary_expr(
             KalkValue::Boolean(boolean) => Ok(KalkValue::Boolean(!boolean)),
             _ => Err(KalkError::InvalidOperator),
         },
-        TokenKind::Percent => num.mul(context, KalkValue::from(0.01f64)),
+        TokenKind::Percent => num.div(context, KalkValue::from(100)),
         TokenKind::Exclamation => prelude::special_funcs::factorial(num),
         _ => Err(KalkError::InvalidOperator),
     }
@@ -317,13 +339,21 @@ pub fn convert_unit(
     if let Some(Stmt::UnitDecl(_, _, unit_def)) =
         context.symbol_table.get_unit(to_unit, from_unit).cloned()
     {
+        let saved = context.symbol_table.get_and_remove_var(DECL_UNIT);
         context.symbol_table.insert(Stmt::VarDecl(
             Identifier::from_full_name(DECL_UNIT),
             Box::new(expr.clone()),
         ));
-
-        let (real, imaginary, _) = as_number_or_zero!(eval_expr(context, &unit_def, None)?);
-        Ok(KalkValue::Number(real, imaginary, Some(to_unit.clone())))
+        let result = eval_expr(context, &unit_def, None);
+        context.symbol_table.get_and_remove_var(DECL_UNIT);
+        if let Some(saved) = saved {
+            context.symbol_table.insert(saved);
+        }
+        if let KalkValue::Number(real, imaginary, _) = result? {
+            Ok(KalkValue::Number(real, imaginary, Some(to_unit.clone())))
+        } else {
+            Err(KalkError::InvalidUnit)
+        }
     } else {
         Err(KalkError::InvalidUnit)
     }
@@ -334,14 +364,18 @@ fn eval_var_expr(
     identifier: &Identifier,
     unit: Option<&String>,
 ) -> Result<KalkValue, KalkError> {
-    // If there is a constant with this name, return a literal expression with its value
-    if let Some(value) = prelude::CONSTANTS.get(identifier.full_name.as_ref() as &str) {
-        return eval_expr(context, &Expr::Literal(float!(*value)), unit);
+    #[cfg(feature = "rug")]
+    let precision = context.precision;
+    #[cfg(not(feature = "rug"))]
+    let precision = 0;
+    if let Some(value) = prelude::constant_value(&identifier.full_name, precision) {
+        return eval_expr(context, &Expr::Preevaluated(value), unit);
     }
 
     if let Some(sum_variables) = &context.sum_variables {
         let sum_variable = sum_variables
             .iter()
+            .rev()
             .find(|x| x.name == identifier.full_name);
         if let Some(sum_variable) = sum_variable {
             return Ok(KalkValue::from(sum_variable.value));
@@ -366,7 +400,6 @@ fn eval_literal_expr(
     value: KalkFloat,
     unit: Option<&String>,
 ) -> Result<KalkValue, KalkError> {
-
     #[allow(unused_mut)]
     let mut float = float!(value);
     #[cfg(feature = "rug")]
@@ -413,7 +446,7 @@ pub(crate) fn eval_fn_call_expr(
     match identifier.full_name.as_ref() {
         "sum" | "prod" => {
             // If loop, eg. sum(k=1, 100, k)
-            if let Expr::Binary(left, TokenKind::Equals, right) = &expressions[0] {
+            if let Some(Expr::Binary(left, TokenKind::Equals, right)) = expressions.first() {
                 if let Expr::Var(var_identifier) = &**left {
                     // Make sure exactly 3 arguments were supplied.
                     if expressions.len() != 3 {
@@ -428,7 +461,7 @@ pub(crate) fn eval_fn_call_expr(
                     return eval_loop(
                         context,
                         identifier,
-                        &var_identifier.pure_name,
+                        &var_identifier.full_name,
                         right,
                         &expressions[1],
                         &expressions[2],
@@ -461,7 +494,11 @@ pub(crate) fn eval_fn_call_expr(
                     &expressions[1],
                     &expressions[2],
                     if let Expr::Var(integration_variable) = &expressions[3] {
-                        &integration_variable.full_name[1..]
+                        integration_variable
+                            .full_name
+                            .strip_prefix('d')
+                            .filter(|name| !name.is_empty())
+                            .ok_or(KalkError::ExpectedDx)?
                     } else {
                         return Err(KalkError::ExpectedDx);
                     },
@@ -527,8 +564,17 @@ pub(crate) fn eval_fn_call_expr(
     if let Some((result, _)) = prelude_func {
         context.is_approximation |= matches!(
             identifier.full_name.as_str(),
-            "lambertw" | "polylog" | "beta_dirichlet" | "zetazero" | "loggamma"
-                | "erf" | "erfc" | "erfinv" | "rref" | "rref_steps" | "orthogonalize"
+            "lambertw"
+                | "polylog"
+                | "beta_dirichlet"
+                | "zetazero"
+                | "loggamma"
+                | "erf"
+                | "erfc"
+                | "erfinv"
+                | "rref"
+                | "rref_steps"
+                | "orthogonalize"
         );
         let takes_matrix = matches!(
             identifier.full_name.as_str(),
@@ -634,7 +680,7 @@ pub(crate) fn eval_fn_call_expr(
                 // the function call is evaluated.
                 // This is necessary since recursive
                 // function calls have the same argument names.
-                old_argument_values.push(context.symbol_table.get_and_remove_var(name));
+                old_argument_values.push((name, context.symbol_table.get_and_remove_var(name)));
 
                 // Now set the new variable value
                 eval_stmt(context, &value)?;
@@ -643,8 +689,11 @@ pub(crate) fn eval_fn_call_expr(
             let fn_value = eval_expr(context, &fn_body, unit);
 
             // Revert to original argument values
-            for old_argument_value in old_argument_values.into_iter().flatten() {
-                context.symbol_table.insert(old_argument_value);
+            for (name, old_argument_value) in old_argument_values {
+                context.symbol_table.get_and_remove_var(name);
+                if let Some(old_argument_value) = old_argument_value {
+                    context.symbol_table.insert(old_argument_value);
+                }
             }
 
             fn_value
@@ -662,49 +711,78 @@ fn eval_loop(
     expression: &Expr,
     unit: Option<String>,
 ) -> Result<KalkValue, KalkError> {
-    if context.sum_variables.is_none() {
-        context.sum_variables = Some(Vec::new());
+    let description = "a finite, unitless integer loop bound between −(2^53−1) and 2^53−1";
+    let start = integer_loop_bound(eval_expr(context, start_expr, None)?, description)?;
+    let end = integer_loop_bound(eval_expr(context, end_expr, None)?, description)?;
+    let is_sum = identifier.full_name == "sum";
+    if start > end {
+        return Ok(KalkValue::Number(
+            float!(if is_sum { 0 } else { 1 }),
+            float!(0),
+            unit,
+        ));
     }
 
-    {
-        let sum_variables = context.sum_variables.as_mut().unwrap();
-        sum_variables.push(SumVar {
+    context
+        .sum_variables
+        .get_or_insert_with(Vec::new)
+        .push(SumVar {
             name: var_name.into(),
-            value: 0,
+            value: start,
         });
-    }
-
-    let start = eval_expr(context, start_expr, None)?.to_f64() as i128;
-    let end = eval_expr(context, end_expr, None)?.to_f64() as i128;
-    let sum_else_prod = match identifier.full_name.as_ref() {
-        "sum" => true,
-        "prod" => false,
-        _ => unreachable!(),
-    };
-    let mut sum = if sum_else_prod {
-        KalkValue::from(0f64)
-    } else {
-        KalkValue::from(1f64)
-    };
-
-    for n in start..=end {
-        let sum_variables = context.sum_variables.as_mut().unwrap();
-        sum_variables.last_mut().unwrap().value = n;
-
-        let eval = eval_expr(context, expression, None)?;
-        if sum_else_prod {
-            sum = sum.add(context, eval)?;
-        } else {
-            sum = sum.mul(context, eval)?;
+    let result = (|| {
+        let mut total: Option<KalkValue> = None;
+        for n in start..=end {
+            context
+                .sum_variables
+                .as_mut()
+                .unwrap()
+                .last_mut()
+                .unwrap()
+                .value = n;
+            let value = eval_expr(context, expression, None)?;
+            if matches!(value, KalkValue::Boolean(_)) {
+                return Err(KalkError::Expected("a numeric sum/product term".into()));
+            }
+            total = Some(match total {
+                Some(previous) if is_sum => previous.add(context, value)?,
+                Some(previous) => previous.mul(context, value)?,
+                None => value,
+            });
         }
+        Ok(match total.unwrap() {
+            KalkValue::Number(real, imaginary, existing) => {
+                KalkValue::Number(real, imaginary, unit.or(existing))
+            }
+            value => value,
+        })
+    })();
+    context.sum_variables.as_mut().unwrap().pop();
+    result
+}
+
+fn real_loop_bound(value: KalkValue, description: &str) -> Result<KalkFloat, KalkError> {
+    match value {
+        KalkValue::Number(real, imaginary, None)
+            if imaginary == 0.0
+                && real.is_finite()
+                && real >= -9_007_199_254_740_991.0
+                && real <= 9_007_199_254_740_991.0 =>
+        {
+            Ok(real)
+        }
+        _ => Err(KalkError::Expected(description.into())),
     }
+}
 
-    let sum_variables = context.sum_variables.as_mut().unwrap();
-    sum_variables.pop();
-
-    let (sum_real, sum_imaginary, _) = as_number_or_zero!(sum);
-
-    Ok(KalkValue::Number(sum_real, sum_imaginary, unit))
+fn integer_loop_bound(value: KalkValue, description: &str) -> Result<i128, KalkError> {
+    let real = real_loop_bound(value, description)?;
+    if real.clone().fract() != 0.0 {
+        return Err(KalkError::Expected(description.into()));
+    }
+    #[cfg(feature = "rug")]
+    let real = real.to_f64();
+    Ok(real as i128)
 }
 
 fn eval_piecewise(
@@ -816,11 +894,11 @@ fn as_indices(context: &mut Context, expressions: &[Expr]) -> Result<Vec<usize>,
             return Err(KalkError::CannotIndexByImaginary);
         }
 
-        let index = value.to_f64() as usize;
-        if index == 0 {
-            return Err(KalkError::ItemOfIndexDoesNotExist(vec![index]));
-        }
-
+        let index = integer_loop_bound(value, "a positive, unitless integer index")?;
+        let index = usize::try_from(index)
+            .ok()
+            .filter(|&index| index > 0)
+            .ok_or_else(|| KalkError::Expected("a positive, unitless integer index".into()))?;
         indices.push(index);
     }
 
@@ -833,62 +911,97 @@ fn eval_comprehension(
     conditions: &[Expr],
     vars: &[RangedVar],
 ) -> Result<Vec<KalkValue>, KalkError> {
-    if vars.len() != conditions.len() {
-        return Err(KalkError::InvalidComprehension(String::from("Expected a new variable to be introduced for every condition (conditions are comma separated).")));
-    }
-
-    let condition = conditions.first().unwrap();
-    let var = vars.first().unwrap();
-    context.symbol_table.insert(Stmt::VarDecl(
-        Identifier::from_full_name(&var.name),
-        Box::new(Expr::Literal(float!(0f64))),
-    ));
-
-    let min = eval_expr(context, &var.min, None)?.to_f64() as i32;
-    let max = eval_expr(context, &var.max, None)?.to_f64() as i32;
-
     let mut values = Vec::new();
-    for i in min..max {
-        context.symbol_table.set(Stmt::VarDecl(
-            Identifier::from_full_name(&var.name),
-            Box::new(Expr::Literal(float!(i))),
-        ));
-
-        if conditions.len() > 1 {
-            let x = eval_comprehension(context, left, &conditions[1..], &vars[1..]);
-            if let Err(err) = x {
-                context.symbol_table.get_and_remove_var(&var.name);
-                return Err(err);
-            }
-
-            for value in x.unwrap() {
-                values.push(Ok(value));
-            }
-        }
-
-        let condition = eval_expr(context, condition, None);
-        match condition {
-            Ok(KalkValue::Boolean(boolean)) => {
-                if boolean && vars.len() == 1 {
-                    values.push(eval_expr(context, left, None));
-                }
-            }
-            Err(err) => values.push(Err(err)),
-            _ => (),
-        }
+    let mut all_requirements = Vec::new();
+    for condition in conditions {
+        let needed = vars
+            .iter()
+            .rposition(|var| crate::ast::references_variable(condition, &var.name));
+        all_requirements.push(needed.map_or(0, |index| index + 1));
     }
+    eval_comprehension_at(
+        context,
+        left,
+        conditions,
+        vars,
+        &all_requirements,
+        0,
+        &mut values,
+    )?;
+    Ok(values)
+}
+
+fn eval_comprehension_at(
+    context: &mut Context,
+    left: &Expr,
+    mut conditions: &[Expr],
+    vars: &[RangedVar],
+    mut requirements: &[usize],
+    depth: usize,
+    values: &mut Vec<KalkValue>,
+) -> Result<(), KalkError> {
+    while requirements
+        .first()
+        .is_some_and(|&required| required <= depth)
+    {
+        match eval_expr(context, &conditions[0], None)? {
+            KalkValue::Boolean(true) => {}
+            KalkValue::Boolean(false) => return Ok(()),
+            _ => {
+                return Err(KalkError::InvalidComprehension(
+                    "all conditions must be Boolean".into(),
+                ))
+            }
+        }
+        conditions = &conditions[1..];
+        requirements = &requirements[1..];
+    }
+    let Some((var, remaining)) = vars.split_first() else {
+        values.push(eval_expr(context, left, None)?);
+        return Ok(());
+    };
+
+    let description = "finite, real, unitless comprehension bounds within ±(2^53−1)";
+    let min = real_loop_bound(eval_expr(context, &var.min, None)?, description)?;
+    let max = real_loop_bound(eval_expr(context, &var.max, None)?, description)?;
+    let min = if var.strict_min {
+        min.floor() + 1.0
+    } else {
+        min.ceil()
+    };
+    let max = if var.strict_max {
+        max.ceil()
+    } else {
+        max.floor() + 1.0
+    };
+    #[cfg(feature = "rug")]
+    let (min, max) = (min.to_f64(), max.to_f64());
+
+    let saved = context.symbol_table.get_and_remove_var(&var.name);
+    let result = (|| {
+        for index in (min as i128)..(max as i128) {
+            context.symbol_table.set(Stmt::VarDecl(
+                Identifier::from_full_name(&var.name),
+                Box::new(Expr::Preevaluated(KalkValue::from(index))),
+            ));
+            eval_comprehension_at(
+                context,
+                left,
+                conditions,
+                remaining,
+                requirements,
+                depth + 1,
+                values,
+            )?;
+        }
+        Ok(())
+    })();
 
     context.symbol_table.get_and_remove_var(&var.name);
-
-    let mut unwrapped_values = Vec::new();
-    for value in values {
-        match value {
-            Ok(unwrapped_value) => unwrapped_values.push(unwrapped_value),
-            Err(err) => return Err(err),
-        }
+    if let Some(saved) = saved {
+        context.symbol_table.insert(saved);
     }
-
-    Ok(unwrapped_values)
+    result
 }
 
 fn eval_equation(
@@ -1230,7 +1343,6 @@ mod tests {
     }
 
     #[test_case(1f64, 2f64, 9f64)]
-    #[test_case(1.2f64, 2.3f64, 9f64)]
     fn test_sum_fn(start: f64, to: f64, result: f64) {
         let stmt = Stmt::Expr(fn_call(
             "sum",

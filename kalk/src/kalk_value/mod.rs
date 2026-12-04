@@ -16,8 +16,6 @@ use wasm_bindgen::prelude::*;
 
 use self::rounding::EstimationResult;
 
-const ACCEPTABLE_COMPARISON_MARGIN: f64 = 0.00000001;
-
 #[cfg(feature = "rug")]
 pub(crate) type KalkFloat = rug::Float;
 
@@ -60,7 +58,8 @@ macro_rules! primitive {
 #[macro_export]
 macro_rules! as_number_or_return {
     ($x:expr) => {{
-        if let KalkValue::Number(real, imaginary, unit) = $x {
+        let value = $x;
+        if let KalkValue::Number(real, imaginary, unit) = value {
             (
                 real,
                 if imaginary == -0f64 {
@@ -72,7 +71,7 @@ macro_rules! as_number_or_return {
             )
         } else {
             return Err(KalkError::UnexpectedType(
-                $x.get_type_name(),
+                value.get_type_name(),
                 vec![String::from("number")],
             ));
         }
@@ -82,7 +81,8 @@ macro_rules! as_number_or_return {
 #[macro_export]
 macro_rules! as_vector_or_return {
     ($x:expr) => {{
-        if let KalkValue::Vector(values) = $x {
+        let value = $x;
+        if let KalkValue::Vector(values) = value {
             if values.len() == 0 {
                 return Err(KalkError::Expected(String::from("a non-empty vector")));
             }
@@ -90,7 +90,7 @@ macro_rules! as_vector_or_return {
             values
         } else {
             return Err(KalkError::UnexpectedType(
-                $x.get_type_name(),
+                value.get_type_name(),
                 vec![String::from("vector")],
             ));
         }
@@ -187,89 +187,96 @@ pub enum KalkValue {
     Matrix(Vec<Vec<KalkValue>>),
 }
 
+fn complex_text(real: &KalkFloat, imaginary: &KalkFloat, a: String, b: String) -> String {
+    if imaginary == &0.0 {
+        a
+    } else if real == &0.0 {
+        b
+    } else {
+        format!(
+            "{a} {} {}",
+            if imaginary < &0.0 { "-" } else { "+" },
+            b.trim_start_matches('-')
+        )
+    }
+}
+
+fn imaginary_text(value: &KalkFloat, rendered: String) -> String {
+    if value == &1.0 {
+        "i".into()
+    } else if value == &-1.0 {
+        "-i".into()
+    } else {
+        format!("{rendered}i")
+    }
+}
+
+fn aggregate_element(value: &KalkValue) -> String {
+    // Exact fraction notation is useful for cells; do not silently replace
+    // values with approximate rounded integers or drop tiny components.
+    value
+        .estimate()
+        .filter(|estimate| estimate.is_exact)
+        .map_or_else(
+            || value.to_string_with_unit().trim_end().to_owned(),
+            |estimate| match value.get_unit() {
+                Some(unit) => format!("{} {unit}", estimate.value),
+                None => estimate.value,
+            },
+        )
+}
+
 impl std::fmt::Display for KalkValue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             KalkValue::Number(real, imaginary, _) => {
-                let as_str = format_number_big(real);
-
-                if self.has_imaginary() {
-                    let imaginary_as_str = format_number_big(&imaginary.clone().abs());
-                    let sign = if imaginary < &0f64 { "-" } else { "+" };
-
-                    if &as_str == "0" {
-                        write!(f, "{}", imaginary_as_str)
-                    } else {
-                        write!(f, "{} {} {}i", as_str, sign, imaginary_as_str)
-                    }
-                } else {
-                    write!(f, "{}", as_str)
-                }
-            }
-            KalkValue::Boolean(is_true) => {
-                if *is_true {
-                    write!(f, "true")
-                } else {
-                    write!(f, "false")
-                }
-            }
-            KalkValue::Vector(values) => {
-                let get_estimation: fn(&KalkValue) -> String = |x| {
-                    x.estimate()
-                        .unwrap_or_else(|| EstimationResult {
-                            value: x.to_string(),
-                            is_exact: false,
-                        })
-                        .value
-                };
-
+                let b = imaginary_text(imaginary, format_number_big(imaginary));
                 write!(
                     f,
-                    "({})",
-                    values
-                        .iter()
-                        .map(get_estimation)
-                        .collect::<Vec<String>>()
-                        .join(", ")
+                    "{}",
+                    complex_text(real, imaginary, format_number_big(real), b)
                 )
             }
+            KalkValue::Boolean(value) => write!(f, "{value}"),
+            KalkValue::Vector(values) => write!(
+                f,
+                "({})",
+                values
+                    .iter()
+                    .map(aggregate_element)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             KalkValue::Matrix(rows) => {
-                let mut value_strings = Vec::new();
-                let mut longest = 0;
-                for row in rows {
-                    for value in row {
-                        let value_str = value
-                            .estimate()
-                            .unwrap_or_else(|| EstimationResult {
-                                value: value.to_string(),
-                                is_exact: false,
-                            })
-                            .value;
-                        longest = longest.max(value_str.len());
-                        value_strings.push(format!("{},", value_str));
+                let rows: Vec<Vec<String>> = rows
+                    .iter()
+                    .map(|row| row.iter().map(aggregate_element).collect())
+                    .collect();
+                let width = rows
+                    .iter()
+                    .flatten()
+                    .map(|cell| cell.chars().count())
+                    .max()
+                    .unwrap_or(0);
+                write!(f, "[")?;
+                for (i, row) in rows.iter().enumerate() {
+                    if i != 0 {
+                        write!(f, "\n ")?;
                     }
-
-                    value_strings.last_mut().unwrap().pop(); // Trailing comma
-                    value_strings.push(String::from("\n"));
-                }
-
-                let mut result = String::from("[");
-                for value_str in value_strings {
-                    if value_str == "\n" {
-                        result.push_str("\n ");
-                    } else {
-                        result.push_str(&format!("{:width$} ", value_str, width = longest + 1));
+                    for (j, cell) in row.iter().enumerate() {
+                        if j + 1 == row.len() {
+                            write!(f, "{cell}")?;
+                        } else {
+                            write!(
+                                f,
+                                "{cell}, {:padding$}",
+                                "",
+                                padding = width - cell.chars().count()
+                            )?;
+                        }
                     }
                 }
-
-                result.pop(); // Trailing new-line
-                result.pop(); // Trailing space
-                result.pop(); // Trailing space
-                result.pop(); // Trailing comma
-                result = result.trim().to_string();
-                result.push(']');
-
-                write!(f, "{}", result)
+                write!(f, "]")
             }
         }
     }
@@ -290,44 +297,25 @@ impl KalkValue {
     }
 
     pub fn to_string_big(&self) -> String {
-        fn trim_num(num_str: String) -> String {
-            num_str
-                .trim_end_matches('0')
-                .trim_end_matches('.')
-                .to_string()
-        }
-
         if let KalkValue::Number(real, imaginary, _) = self {
-            if !self.has_imaginary() {
-                return trim_num(real.to_string());
-            }
-
-            let sign = if imaginary < &0f64 { "-" } else { "+" };
-            format!(
-                "{} {} {}i",
-                spaced(&trim_num(real.to_string())),
-                sign,
-                spaced(&trim_num(imaginary.to_string()))
-            )
+            let b = imaginary_text(imaginary, rounding::trim_zeroes(&imaginary.to_string()));
+            complex_text(real, imaginary, rounding::trim_zeroes(&real.to_string()), b)
         } else {
-            trim_num(self.to_string())
+            self.to_string()
         }
     }
 
     pub fn to_string_real(&self, radix: u8) -> String {
-        radix::to_radix_pretty(self.to_f64(), radix)
+        radix::to_radix_pretty_native(&self.to_float(), radix)
     }
 
     pub fn to_string_imaginary(&self, radix: u8, include_i: bool) -> String {
-        let value = radix::to_radix_pretty(self.imaginary_to_f64(), radix);
-        if include_i && value == "1" {
-            String::from("i")
-        } else if include_i && value == "-1" {
-            String::from("-i")
-        } else if include_i {
-            format!("{}i", value)
+        let value = self.imaginary_to_float();
+        let rendered = radix::to_radix_pretty_native(&value, radix);
+        if include_i {
+            imaginary_text(&value, rendered)
         } else {
-            value
+            rendered
         }
     }
 
@@ -343,103 +331,62 @@ impl KalkValue {
         self.pretty_radix(radix, format, false)
     }
 
-    fn pretty_radix(&self, radix: u8, format: ScientificNotationFormat, include_estimate: bool) -> String {
+    fn pretty_radix(
+        &self,
+        radix: u8,
+        format: ScientificNotationFormat,
+        include_estimate: bool,
+    ) -> String {
         let (real, imaginary, unit) = match self {
             KalkValue::Number(real, imaginary, unit) => (real, imaginary, unit),
             _ => return self.to_string(),
         };
 
-        let real_f64 = self.to_f64();
-        let imaginary_f64 = self.imaginary_to_f64();
-        if real_f64.is_nan() || imaginary_f64.is_nan() {
-            return String::from("Not defined.");
+        if real.is_nan() || imaginary.is_nan() {
+            return "Not defined.".into();
         }
 
-        if real_f64.is_infinite() {
-            return format!("{}∞", if real_f64.is_sign_negative() { "-" } else { "" });
-        }
-
-        let sci_notation_real = self.to_scientific_notation(ComplexNumberType::Real);
-        let mut new_real = real.clone();
-        let mut new_imaginary = imaginary.clone();
+        let engineering = radix == 10 && matches!(format, ScientificNotationFormat::Engineering);
         let mut has_scientific_notation = false;
-        let is_engineering_mode = matches!(format, ScientificNotationFormat::Engineering);
-        let result_str = if is_engineering_mode {
-            has_scientific_notation = true;
-
-            sci_notation_real.to_string_format(ScientificNotationFormat::Engineering)
-        } else if (-6..8).contains(&sci_notation_real.exponent) || real == &0f64 {
-            self.to_string_real(radix)
-        } else if sci_notation_real.exponent <= -14 {
-            new_real = float!(0);
-
-            String::from("0")
-        } else if radix == 10 {
-            has_scientific_notation = true;
-
-            sci_notation_real.to_string_format(format)
-        } else {
-            self.to_string_real(radix)
-        };
-
-        let sci_notation_imaginary = self.to_scientific_notation(ComplexNumberType::Imaginary);
-        let result_str_imaginary = if is_engineering_mode {
-            has_scientific_notation = true;
-
-            sci_notation_imaginary.to_string_format(ScientificNotationFormat::Engineering)
-        } else if (-6..8).contains(&sci_notation_imaginary.exponent)
-            || imaginary == &0f64
-            || imaginary == &1f64
-        {
-            self.to_string_imaginary(radix, true)
-        } else if sci_notation_imaginary.exponent <= -14 {
-            new_imaginary = float!(0);
-            String::from("0")
-        } else if radix == 10 {
-            has_scientific_notation = true;
-
-            sci_notation_imaginary.to_string_format(format)
-        } else {
-            self.to_string_real(radix)
-        };
-
-        let mut output = result_str;
-        if imaginary != &0f64 && new_imaginary != 0f64 && result_str_imaginary != "0" {
-            // If the real value is 0, and there is an imaginary one,
-            // clear the output so that the real value is not shown.
-            if output == "0" {
-                output = String::new();
+        let mut render = |value: &KalkFloat, kind| {
+            let is_imaginary = kind == ComplexNumberType::Imaginary;
+            if value.is_infinite() {
+                let sign = if value.is_sign_negative() { "-" } else { "" };
+                return format!("{sign}∞{}", if is_imaginary { "i" } else { "" });
             }
-
-            // If there is a real value as well
-            if !output.is_empty() {
-                output.push_str(&format!(
-                    " {} {}",
-                    if imaginary < &0f64 { "-" } else { "+" },
-                    result_str_imaginary.trim_start_matches('-'),
-                ));
+            let scientific = self.to_scientific_notation(kind);
+            if radix == 10
+                && (engineering || (value != &0.0 && !(-6..8).contains(&scientific.exponent)))
+            {
+                has_scientific_notation = true;
+                return scientific.to_string_format(format);
+            }
+            let rendered = radix::to_radix_pretty_native(value, radix);
+            if is_imaginary {
+                imaginary_text(value, rendered)
             } else {
-                output.push_str(&result_str_imaginary);
+                rendered
             }
-        }
-
+        };
+        let a = render(real, ComplexNumberType::Real);
+        let b = render(imaginary, ComplexNumberType::Imaginary);
+        let mut output = complex_text(real, imaginary, a, b);
         if let Some(unit) = unit {
-            output.push_str(&format!(" {}", unit));
+            output.push_str(&format!(" {unit}"));
         }
 
-        if !include_estimate {
-            return output;
-        }
-
-        let new_value = KalkValue::Number(new_real, new_imaginary, unit.clone());
-
-        if let Some(estimate) = new_value.estimate() {
-            if estimate.value != output && radix == 10 {
-                let equal_sign = if estimate.is_exact { "=" } else { "≈" };
-                output.push_str(&format!(" {equal_sign} {}", estimate.value));
+        if include_estimate && radix == 10 && !engineering && self.is_finite() {
+            if let Some(estimate) = self.estimate() {
+                if estimate.value != output {
+                    let sign = if estimate.is_exact { "=" } else { "≈" };
+                    output.push_str(&format!(" {sign} {}", estimate.value));
+                }
+            } else if has_scientific_notation {
+                let ordinary = self.to_string();
+                if ordinary != output {
+                    output.insert_str(0, &format!("{ordinary} ≈ "));
+                }
             }
-        } else if has_scientific_notation && !is_engineering_mode {
-            output.insert_str(0, &format!("{} ≈ ", self));
         }
 
         output
@@ -606,25 +553,13 @@ impl KalkValue {
         &self,
         complex_number_type: ComplexNumberType,
     ) -> ScientificNotation {
-        let value = match complex_number_type {
-            ComplexNumberType::Real => self.to_f64(),
-            ComplexNumberType::Imaginary => self.imaginary_to_f64(),
+        let imaginary = complex_number_type == ComplexNumberType::Imaginary;
+        let value = if imaginary {
+            self.imaginary_to_float()
+        } else {
+            self.to_float()
         };
-        if !value.is_finite() || value == 0.0 {
-            return ScientificNotation {
-                value: 0.0,
-                exponent: 0,
-                imaginary: complex_number_type == ComplexNumberType::Imaginary,
-            };
-        }
-        let exponent = value.abs().log10().floor() as i32 + 1;
-
-        ScientificNotation {
-            value: value / (10f64.powf(exponent as f64 - 1f64)),
-            // I... am not sure what else to do...
-            exponent,
-            imaginary: complex_number_type == ComplexNumberType::Imaginary,
-        }
+        scientific_parts(&value, imaginary)
     }
 
     pub fn has_unit(&self) -> bool {
@@ -648,10 +583,13 @@ impl KalkValue {
         context: &mut crate::interpreter::Context,
         to_unit: &str,
     ) -> Option<KalkValue> {
-        if let KalkValue::Number(real, _, unit) = self {
+        if let KalkValue::Number(real, imaginary, unit) = self {
+            if unit.as_deref() == Some(to_unit) {
+                return Some(self.clone());
+            }
             let result = crate::interpreter::convert_unit(
                 context,
-                &Expr::Literal(real.clone()),
+                &Expr::Preevaluated(KalkValue::Number(real.clone(), imaginary.clone(), None)),
                 unit.as_ref(),
                 Some(&to_unit.to_string()),
             );
@@ -667,7 +605,7 @@ impl KalkValue {
         context: &mut crate::interpreter::Context,
         rhs: KalkValue,
     ) -> Result<KalkValue, KalkError> {
-        let right = calculate_unit(context, &self, rhs.clone()).unwrap_or(rhs);
+        let right = additive_rhs(context, &self, rhs)?;
         self.add_without_unit(&right)
     }
 
@@ -676,26 +614,24 @@ impl KalkValue {
         context: &mut crate::interpreter::Context,
         rhs: KalkValue,
     ) -> Result<KalkValue, KalkError> {
-        let right = calculate_unit(context, &self, rhs.clone()).unwrap_or(rhs);
+        let right = additive_rhs(context, &self, rhs)?;
         self.sub_without_unit(&right)
     }
 
     pub(crate) fn mul(
         self,
-        context: &mut crate::interpreter::Context,
+        _context: &mut crate::interpreter::Context,
         rhs: KalkValue,
     ) -> Result<KalkValue, KalkError> {
-        let right = calculate_unit(context, &self, rhs.clone()).unwrap_or(rhs);
-        self.mul_without_unit(&right)
+        self.mul_without_unit(&rhs)
     }
 
     pub(crate) fn div(
         self,
-        context: &mut crate::interpreter::Context,
+        _context: &mut crate::interpreter::Context,
         rhs: KalkValue,
     ) -> Result<KalkValue, KalkError> {
-        let right = calculate_unit(context, &self, rhs.clone()).unwrap_or(rhs);
-        self.div_without_unit(&right)
+        self.div_without_unit(&rhs)
     }
 
     fn shift(op: &str, lhs: &KalkValue, rhs: KalkValue) -> Result<KalkValue, KalkError> {
@@ -736,11 +672,10 @@ impl KalkValue {
 
     pub(crate) fn pow(
         self,
-        context: &mut crate::interpreter::Context,
+        _context: &mut crate::interpreter::Context,
         rhs: KalkValue,
     ) -> Result<KalkValue, KalkError> {
-        let right = calculate_unit(context, &self, rhs.clone()).unwrap_or(rhs);
-        self.pow_without_unit(&right)
+        self.pow_without_unit(&rhs)
     }
 
     pub(crate) fn rem(
@@ -748,10 +683,14 @@ impl KalkValue {
         context: &mut crate::interpreter::Context,
         rhs: KalkValue,
     ) -> Result<KalkValue, KalkError> {
-        Ok(if let KalkValue::Number(real, _, _) = &self {
-            let right = calculate_unit(context, &self, rhs.clone()).unwrap_or(rhs);
+        Ok(if let KalkValue::Number(real, _, unit) = &self {
+            let right = additive_rhs(context, &self, rhs)?;
             if let KalkValue::Number(right_real, _, right_unit) = right {
-                KalkValue::Number(real % right_real, float!(0f64), right_unit)
+                KalkValue::Number(
+                    real % right_real,
+                    float!(0f64),
+                    right_unit.or_else(|| unit.clone()),
+                )
             } else {
                 self
             }
@@ -765,7 +704,7 @@ impl KalkValue {
         context: &mut crate::interpreter::Context,
         rhs: KalkValue,
     ) -> Result<KalkValue, KalkError> {
-        let right = calculate_unit(context, &self, rhs.clone()).unwrap_or(rhs);
+        let right = additive_rhs(context, &self, rhs)?;
         self.eq_without_unit(&right)
     }
 
@@ -774,7 +713,7 @@ impl KalkValue {
         context: &mut crate::interpreter::Context,
         rhs: KalkValue,
     ) -> Result<KalkValue, KalkError> {
-        let right = calculate_unit(context, &self, rhs.clone()).unwrap_or(rhs);
+        let right = additive_rhs(context, &self, rhs)?;
         self.not_eq_without_unit(&right)
     }
 
@@ -783,7 +722,7 @@ impl KalkValue {
         context: &mut crate::interpreter::Context,
         rhs: KalkValue,
     ) -> Result<KalkValue, KalkError> {
-        let right = calculate_unit(context, &self, rhs.clone()).unwrap_or(rhs);
+        let right = additive_rhs(context, &self, rhs)?;
         self.greater_than_without_unit(&right)
     }
 
@@ -792,7 +731,7 @@ impl KalkValue {
         context: &mut crate::interpreter::Context,
         rhs: KalkValue,
     ) -> Result<KalkValue, KalkError> {
-        let right = calculate_unit(context, &self, rhs.clone()).unwrap_or(rhs);
+        let right = additive_rhs(context, &self, rhs)?;
         self.less_than_without_unit(&right)
     }
 
@@ -801,7 +740,7 @@ impl KalkValue {
         context: &mut crate::interpreter::Context,
         rhs: KalkValue,
     ) -> Result<KalkValue, KalkError> {
-        let right = calculate_unit(context, &self, rhs.clone()).unwrap_or(rhs);
+        let right = additive_rhs(context, &self, rhs)?;
         if let (KalkValue::Boolean(greater), KalkValue::Boolean(equal)) = (
             self.greater_than_without_unit(&right)?,
             self.eq_without_unit(&right)?,
@@ -817,7 +756,7 @@ impl KalkValue {
         context: &mut crate::interpreter::Context,
         rhs: KalkValue,
     ) -> Result<KalkValue, KalkError> {
-        let right = calculate_unit(context, &self, rhs.clone()).unwrap_or(rhs);
+        let right = additive_rhs(context, &self, rhs)?;
         if let (KalkValue::Boolean(less), KalkValue::Boolean(equal)) = (
             self.less_than_without_unit(&right)?,
             self.eq_without_unit(&right)?,
@@ -857,12 +796,12 @@ impl KalkValue {
     pub(crate) fn add_without_unit(self, rhs: &KalkValue) -> Result<KalkValue, KalkError> {
         match (self.clone(), rhs) {
             (
-                KalkValue::Number(real, imaginary, _),
+                KalkValue::Number(real, imaginary, left_unit),
                 KalkValue::Number(real_rhs, imaginary_rhs, unit),
             ) => Ok(KalkValue::Number(
                 real + real_rhs,
                 imaginary + imaginary_rhs,
-                unit.clone(),
+                additive_unit(left_unit.as_ref(), unit.as_ref())?,
             )),
             (KalkValue::Matrix(_), _) | (_, KalkValue::Matrix(_)) => {
                 calculate_matrix(self, rhs, &KalkValue::add_without_unit)
@@ -881,12 +820,12 @@ impl KalkValue {
     pub(crate) fn sub_without_unit(self, rhs: &KalkValue) -> Result<KalkValue, KalkError> {
         match (self.clone(), rhs) {
             (
-                KalkValue::Number(real, imaginary, _),
+                KalkValue::Number(real, imaginary, left_unit),
                 KalkValue::Number(real_rhs, imaginary_rhs, unit),
             ) => Ok(KalkValue::Number(
                 real - real_rhs,
                 imaginary - imaginary_rhs,
-                unit.clone(),
+                additive_unit(left_unit.as_ref(), unit.as_ref())?,
             )),
             (KalkValue::Matrix(_), _) | (_, KalkValue::Matrix(_)) => {
                 calculate_matrix(self, rhs, &KalkValue::sub_without_unit)
@@ -903,29 +842,23 @@ impl KalkValue {
     }
 
     pub(crate) fn mul_without_unit(self, rhs: &KalkValue) -> Result<KalkValue, KalkError> {
-        // Make sure matrix is always first to avoid having to match
-        // different orders in the next match expression.
-        let (lhs, rhs) = match (&self, rhs) {
-            (KalkValue::Matrix(_), KalkValue::Matrix(_)) => (&self, rhs),
-            (_, KalkValue::Matrix(_)) => (rhs, &self),
-            _ => (&self, rhs),
-        };
-
+        let lhs = &self;
         match (lhs, rhs) {
             (
-                KalkValue::Number(real, imaginary, _),
+                KalkValue::Number(real, imaginary, left_unit),
                 KalkValue::Number(real_rhs, imaginary_rhs, unit),
             ) => Ok(KalkValue::Number(
                 // (a + bi)(c + di) = ac + adi + bci + bdi²
                 real.clone() * real_rhs - imaginary.clone() * imaginary_rhs,
                 real.clone() * imaginary_rhs + imaginary * real_rhs,
-                unit.clone(),
+                combine_units(left_unit.as_deref(), unit.as_deref(), 1)?,
             )),
-            (KalkValue::Matrix(_), KalkValue::Number(_, _, _)) => {
+            (KalkValue::Matrix(_), KalkValue::Number(_, _, _))
+            | (KalkValue::Number(_, _, _), KalkValue::Matrix(_)) => {
                 calculate_matrix(lhs.clone(), rhs, &KalkValue::mul_without_unit)
             }
             (KalkValue::Matrix(rows), KalkValue::Vector(values_rhs)) => {
-                if rows.first().unwrap().len() != values_rhs.len() {
+                if matrix_columns(rows)? != values_rhs.len() {
                     return Err(KalkError::IncompatibleVectorsMatrixes);
                 }
 
@@ -944,18 +877,18 @@ impl KalkValue {
                 Ok(KalkValue::Vector(new_values))
             }
             (KalkValue::Matrix(rows), KalkValue::Matrix(rows_rhs)) => {
-                let lhs_columns = rows.first().unwrap();
-                if lhs_columns.len() != rows_rhs.len() {
+                let lhs_columns = matrix_columns(rows)?;
+                if lhs_columns != rows_rhs.len() {
                     return Err(KalkError::IncompatibleVectorsMatrixes);
                 }
 
-                let rhs_columns = rows_rhs.first().unwrap();
-                let mut result = vec![vec![KalkValue::from(0f64); rhs_columns.len()]; rows.len()];
+                let rhs_columns = matrix_columns(rows_rhs)?;
+                let mut result = vec![vec![KalkValue::from(0f64); rhs_columns]; rows.len()];
 
                 // For every row in lhs
                 for i in 0..rows.len() {
                     // For every column in rhs
-                    for j in 0..rhs_columns.len() {
+                    for j in 0..rhs_columns {
                         let mut sum = KalkValue::from(0f64);
 
                         // For every value in the current lhs row
@@ -971,13 +904,26 @@ impl KalkValue {
 
                 Ok(KalkValue::Matrix(result))
             }
-            (KalkValue::Vector(values), KalkValue::Number(_, _, _)) => {
-                let mut multiplied_values = Vec::new();
-                for value in values {
-                    multiplied_values.push(value.clone().mul_without_unit(rhs)?);
+            (KalkValue::Vector(values), KalkValue::Matrix(rows)) => {
+                let columns = matrix_columns(rows)?;
+                if values.len() != rows.len() {
+                    return Err(KalkError::IncompatibleVectorsMatrixes);
                 }
-
-                Ok(KalkValue::Vector(multiplied_values))
+                (0..columns)
+                    .map(|column| {
+                        values
+                            .iter()
+                            .zip(rows)
+                            .try_fold(KalkValue::from(0), |sum, (value, row)| {
+                                sum.add_without_unit(&value.clone().mul_without_unit(&row[column])?)
+                            })
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(KalkValue::Vector)
+            }
+            (KalkValue::Vector(_), KalkValue::Number(_, _, _))
+            | (KalkValue::Number(_, _, _), KalkValue::Vector(_)) => {
+                calculate_vector(self, rhs, &KalkValue::mul_without_unit)
             }
             (KalkValue::Vector(values), KalkValue::Vector(values_rhs)) => {
                 if values.len() != values_rhs.len() {
@@ -1001,23 +947,66 @@ impl KalkValue {
 
     pub(crate) fn div_without_unit(self, rhs: &KalkValue) -> Result<KalkValue, KalkError> {
         match (self.clone(), rhs.clone()) {
-            (KalkValue::Number(real, _, _), KalkValue::Number(real_rhs, _, unit)) => {
-                // Avoid unecessary calculations
-                if !self.has_imaginary() && !rhs.has_imaginary() {
-                    Ok(KalkValue::Number(real / real_rhs, float!(0f64), unit))
-                } else {
-                    // Multiply both the numerator and denominator
-                    // with the conjugate of the denominator, and divide.
-                    let conjugate = rhs.get_conjugate()?;
-                    let (numerator, numerator_imaginary) =
-                        self.mul_without_unit(&conjugate)?.values();
-                    let (denominator, _) = rhs.clone().mul_without_unit(&conjugate)?.values();
-                    Ok(KalkValue::Number(
-                        numerator / denominator.clone(),
-                        numerator_imaginary / denominator,
+            (KalkValue::Number(real, imaginary, left_unit), KalkValue::Number(c, d, unit)) => {
+                let unit = combine_units(left_unit.as_deref(), unit.as_deref(), -1)?;
+                if d == 0.0 {
+                    return Ok(KalkValue::Number(
+                        real / c.clone(),
+                        if imaginary == 0.0 {
+                            imaginary
+                        } else {
+                            imaginary / c
+                        },
                         unit,
-                    ))
+                    ));
                 }
+                if c == 0.0 {
+                    return Ok(KalkValue::Number(imaginary / &d, -(real / d), unit));
+                }
+                // Normalize the divisor to avoid squaring huge or tiny inputs.
+                let c_abs = c.clone().abs();
+                let d_abs = d.clone().abs();
+                let scale = if c_abs >= d_abs { c_abs } else { d_abs };
+                let c = c / scale.clone();
+                let d = d / scale.clone();
+                let denominator = c.clone() * &c + d.clone() * &d;
+                let b_abs = imaginary.clone().abs();
+                let a_abs = real.clone().abs();
+                let numerator_scale = if a_abs >= b_abs { a_abs } else { b_abs };
+                if numerator_scale == 0.0 && scale.is_finite() {
+                    return Ok(KalkValue::Number(real, imaginary, unit));
+                }
+                let c = c / denominator.clone();
+                let d = d / denominator;
+                let direct_real = real.clone() * &c + imaginary.clone() * &d;
+                let direct_imaginary = imaginary.clone() * &c - real.clone() * &d;
+                // Prefer the unscaled numerator when it fits: normalizing it
+                // can erase a tiny component next to a much larger one.
+                if direct_real.is_finite()
+                    && direct_imaginary.is_finite()
+                    && (numerator_scale >= f64::MIN_POSITIVE || scale >= 1.0)
+                {
+                    return Ok(KalkValue::Number(
+                        direct_real / &scale,
+                        direct_imaginary / scale,
+                        unit,
+                    ));
+                }
+                let a = real / numerator_scale.clone();
+                let b = imaginary / numerator_scale.clone();
+                let ratio = numerator_scale.clone() / scale.clone();
+                let rescale = |component: KalkFloat| {
+                    if ratio.is_infinite() {
+                        component * numerator_scale.clone() / scale.clone()
+                    } else {
+                        component * &ratio
+                    }
+                };
+                Ok(KalkValue::Number(
+                    rescale(a.clone() * &c + b.clone() * &d),
+                    rescale(b * c - a * d),
+                    unit,
+                ))
             }
             (KalkValue::Matrix(_), _) | (_, KalkValue::Matrix(_)) => {
                 calculate_matrix(self, rhs, &KalkValue::div_without_unit)
@@ -1036,26 +1025,91 @@ impl KalkValue {
     pub(crate) fn pow_without_unit(self, rhs: &KalkValue) -> Result<KalkValue, KalkError> {
         match (self.clone(), rhs) {
             (
-                KalkValue::Number(real, imaginary, _),
+                KalkValue::Number(real, imaginary, left_unit),
                 KalkValue::Number(real_rhs, imaginary_rhs, unit),
             ) => {
+                let integer = real_rhs.is_finite() && real_rhs.clone().fract() == 0.0;
+                if unit.is_some() {
+                    return Err(KalkError::InvalidUnit);
+                }
+                let unit = match left_unit.as_deref() {
+                    Some(_)
+                        if !integer
+                            || imaginary_rhs != &0.0
+                            || real_rhs.clone().abs() > i32::MAX as f64 =>
+                    {
+                        return Err(KalkError::InvalidUnit)
+                    }
+                    Some(label) => combine_units(None, Some(label), primitive!(real_rhs) as i32)?,
+                    None => None,
+                };
+                if imaginary_rhs == &0.0 && real_rhs == &0.0 {
+                    return Ok(KalkValue::Number(float!(1), float!(0), unit.clone()));
+                }
+                if real == 0.0 && imaginary == 0.0 && imaginary_rhs != &0.0 {
+                    return Ok(Self::nan());
+                }
                 if self.has_imaginary()
-                    || imaginary_rhs != &0f64
-                    || (real < 0f64 && real_rhs.clone().abs() < 1f64)
+                    && imaginary_rhs == &0.0
+                    && integer
+                    && real_rhs.clone().abs() <= u32::MAX as f64
                 {
-                    let a = real;
-                    let b = imaginary;
+                    let mut exponent = primitive!(real_rhs).abs() as u32;
+                    let mut base = if real_rhs < &0.0 {
+                        KalkValue::from(1).div_without_unit(&KalkValue::Number(
+                            real.clone(),
+                            imaginary.clone(),
+                            None,
+                        ))?
+                    } else {
+                        KalkValue::Number(real.clone(), imaginary.clone(), None)
+                    };
+                    let mut result = KalkValue::from(1);
+                    while exponent > 0 {
+                        if exponent & 1 == 1 {
+                            result = result.mul_without_unit(&base)?;
+                        }
+                        exponent >>= 1;
+                        if exponent != 0 {
+                            base = base.clone().mul_without_unit(&base)?;
+                        }
+                    }
+                    let (real, imaginary) = result.values();
+                    return Ok(KalkValue::Number(real, imaginary, unit.clone()));
+                }
+                if real < 0.0
+                    && real.is_finite()
+                    && imaginary == 0.0
+                    && imaginary_rhs == &0.0
+                    && !integer
+                {
+                    // Odd half-integer powers of a negative real lie exactly
+                    // on the imaginary axis; don't manufacture a cosine residue.
+                    let quadrant = real_rhs.clone() % 2.0f64;
+                    if quadrant == 0.5 || quadrant == -1.5 || quadrant == -0.5 || quadrant == 1.5 {
+                        let magnitude = pow(-real, real_rhs.clone());
+                        let component = if quadrant == 0.5 || quadrant == -1.5 {
+                            magnitude
+                        } else {
+                            -magnitude
+                        };
+                        return Ok(KalkValue::Number(float!(0), component, unit));
+                    }
+                }
+                if self.has_imaginary() || imaginary_rhs != &0.0 || (real < 0.0 && !integer) {
+                    let arg = crate::prelude::funcs::arg(self)?.values().0;
+                    let a = real.abs();
+                    let b = imaginary.abs();
+                    let (larger, smaller) = if a >= b { (a, b) } else { (b, a) };
+                    let ratio = smaller / larger.clone();
+                    let log_abs = larger.ln() + (ratio.clone() * ratio + 1.0f64).ln() * 0.5f64;
                     let c = real_rhs;
                     let d = imaginary_rhs;
-                    let arg = crate::prelude::funcs::arg(self)?.values().0;
-                    let raised = a.clone() * a + b.clone() * b;
-                    let exp =
-                        pow(raised.clone(), c.clone() / 2f64) * (-d.clone() * arg.clone()).exp();
-                    let polar = c * arg + d.clone() / 2f64 * raised.ln();
-
+                    let modulus = (c.clone() * &log_abs - d.clone() * &arg).exp();
+                    let angle = c.clone() * arg + d.clone() * log_abs;
                     Ok(KalkValue::Number(
-                        polar.clone().cos() * exp.clone(),
-                        polar.sin() * exp,
+                        angle.clone().cos() * &modulus,
+                        angle.sin() * modulus,
                         unit.clone(),
                     ))
                 } else {
@@ -1066,43 +1120,44 @@ impl KalkValue {
                     ))
                 }
             }
-            (KalkValue::Matrix(rows), KalkValue::Number(real, _, _)) => {
-                if real < &0f64 || real.clone().fract() > 0.000001f64 {
-                    return Err(KalkError::Expected(String::from("a positive integer")));
-                }
-
-                if rhs.has_imaginary() {
+            (KalkValue::Matrix(rows), KalkValue::Number(real, imaginary, unit)) => {
+                if imaginary != &0.0 {
                     return Err(KalkError::ExpectedReal);
                 }
-
-                if rows.len() != rows.first().unwrap().len() {
-                    return Err(KalkError::Expected(String::from("a square matrix")));
+                if unit.is_some()
+                    || !real.is_finite()
+                    || real < &0.0
+                    || real.clone().fract() != 0.0
+                    || real > &(u32::MAX as f64)
+                {
+                    return Err(KalkError::Expected(
+                        "a unitless integer exponent from 0 to 4294967295".into(),
+                    ));
                 }
-
-                if real == &0f64 {
-                    return Ok(KalkValue::from(1f64));
+                let n = matrix_columns(&rows)?;
+                if rows.len() != n {
+                    return Err(KalkError::Expected("a square matrix".into()));
                 }
-
-                let mut result = KalkValue::from(1f64);
-                for _ in 0..primitive!(real) as i32 {
-                    result = result.mul_without_unit(&self)?;
-                }
-
-                Ok(result)
-            }
-            (KalkValue::Number(_, _, _), KalkValue::Matrix(rows)) => {
-                let mut new_rows = Vec::new();
-                for row in rows {
-                    new_rows.push(Vec::new());
-                    for item in row {
-                        new_rows
-                            .last_mut()
-                            .unwrap()
-                            .push(self.clone().pow_without_unit(item)?);
+                let mut exponent = primitive!(real) as u32;
+                let mut base = self;
+                let mut result = KalkValue::Matrix(
+                    (0..n)
+                        .map(|i| (0..n).map(|j| KalkValue::from(i32::from(i == j))).collect())
+                        .collect(),
+                );
+                while exponent > 0 {
+                    if exponent & 1 == 1 {
+                        result = result.mul_without_unit(&base)?;
+                    }
+                    exponent >>= 1;
+                    if exponent != 0 {
+                        base = base.clone().mul_without_unit(&base)?;
                     }
                 }
-
-                Ok(KalkValue::Matrix(new_rows))
+                Ok(result)
+            }
+            (KalkValue::Number(_, _, _), KalkValue::Matrix(_)) => {
+                calculate_matrix(self, rhs, &KalkValue::pow_without_unit)
             }
             (KalkValue::Vector(_), _) | (_, KalkValue::Vector(_)) => {
                 calculate_vector(self, rhs, &KalkValue::pow_without_unit)
@@ -1121,14 +1176,17 @@ impl KalkValue {
                 KalkValue::Number(real, imaginary, _),
                 KalkValue::Number(real_rhs, imaginary_rhs, _),
             ) => Ok(KalkValue::Boolean(
-                (real.clone() - real_rhs.clone()).abs() < ACCEPTABLE_COMPARISON_MARGIN
-                    && (imaginary.clone() - imaginary_rhs.clone()).abs()
-                        < ACCEPTABLE_COMPARISON_MARGIN,
+                real == real_rhs && imaginary == imaginary_rhs,
             )),
             (KalkValue::Boolean(boolean), KalkValue::Boolean(boolean_rhs)) => {
                 Ok(KalkValue::Boolean(boolean == boolean_rhs))
             }
             (KalkValue::Matrix(rows), KalkValue::Matrix(rows_rhs)) => {
+                if rows.len() != rows_rhs.len()
+                    || rows.iter().zip(rows_rhs).any(|(a, b)| a.len() != b.len())
+                {
+                    return Ok(KalkValue::Boolean(false));
+                }
                 let mut matrices_are_equal = true;
                 for (row, row_rhs) in rows.iter().zip(rows_rhs) {
                     for (value, value_rhs) in row.iter().zip(row_rhs) {
@@ -1144,6 +1202,9 @@ impl KalkValue {
             }
 
             (KalkValue::Vector(values), KalkValue::Vector(values_rhs)) => {
+                if values.len() != values_rhs.len() {
+                    return Ok(KalkValue::Boolean(false));
+                }
                 let mut vecs_are_equal = true;
                 for (value, value_rhs) in values.iter().zip(values_rhs) {
                     if let KalkValue::Boolean(are_equal) = value.eq_without_unit(value_rhs)? {
@@ -1164,31 +1225,9 @@ impl KalkValue {
     }
 
     pub(crate) fn not_eq_without_unit(&self, rhs: &KalkValue) -> Result<KalkValue, KalkError> {
-        match (self, rhs) {
-            (
-                KalkValue::Number(real, imaginary, _),
-                KalkValue::Number(real_rhs, imaginary_rhs, _),
-            ) => Ok(KalkValue::Boolean(
-                (real.clone() - real_rhs.clone()).abs() > ACCEPTABLE_COMPARISON_MARGIN
-                    || (imaginary.clone() - imaginary_rhs.clone()).abs()
-                        > ACCEPTABLE_COMPARISON_MARGIN,
-            )),
-            (KalkValue::Boolean(boolean), KalkValue::Boolean(boolean_rhs)) => {
-                Ok(KalkValue::Boolean(boolean != boolean_rhs))
-            }
-            (KalkValue::Vector(_), KalkValue::Vector(_))
-            | (KalkValue::Matrix(_), KalkValue::Matrix(_)) => {
-                if let KalkValue::Boolean(boolean) = self.eq_without_unit(rhs)? {
-                    Ok(KalkValue::Boolean(!boolean))
-                } else {
-                    unreachable!()
-                }
-            }
-            _ => Err(KalkError::IncompatibleTypesForOperation(
-                String::from("not equal"),
-                self.get_type_name(),
-                rhs.get_type_name(),
-            )),
+        match self.eq_without_unit(rhs)? {
+            KalkValue::Boolean(equal) => Ok(KalkValue::Boolean(!equal)),
+            _ => unreachable!(),
         }
     }
 
@@ -1201,9 +1240,9 @@ impl KalkValue {
         }
 
         match (self, rhs) {
-            (KalkValue::Number(real, _, _), KalkValue::Number(real_rhs, _, _)) => Ok(
-                KalkValue::Boolean(real.clone() - real_rhs.clone() > ACCEPTABLE_COMPARISON_MARGIN),
-            ),
+            (KalkValue::Number(real, _, _), KalkValue::Number(real_rhs, _, _)) => {
+                Ok(KalkValue::Boolean(real > real_rhs))
+            }
             _ => Err(KalkError::IncompatibleTypesForOperation(
                 String::from("greater than"),
                 self.get_type_name(),
@@ -1218,9 +1257,9 @@ impl KalkValue {
         }
 
         match (self, rhs) {
-            (KalkValue::Number(real, _, _), KalkValue::Number(real_rhs, _, _)) => Ok(
-                KalkValue::Boolean(real.clone() - real_rhs.clone() < -ACCEPTABLE_COMPARISON_MARGIN),
-            ),
+            (KalkValue::Number(real, _, _), KalkValue::Number(real_rhs, _, _)) => {
+                Ok(KalkValue::Boolean(real < real_rhs))
+            }
             _ => Err(KalkError::IncompatibleTypesForOperation(
                 String::from("less than"),
                 self.get_type_name(),
@@ -1259,34 +1298,73 @@ pub fn format_number(input: f64) -> String {
 }
 
 #[cfg(feature = "rug")]
-pub fn format_number_big(input: &Float) -> String {
-    if input.clone().abs().log10() < 0f64 {
-        return input.to_f64().to_string();
-    }
-
-    let input_str = input.to_string();
-    let mut result = if input_str.contains('.') {
-        input_str
-            .trim_end_matches('0')
-            .trim_end_matches('.')
-            .to_string()
-    } else {
-        input_str
-    };
-
-    if let Some(dot_index) = result.find('.') {
-        let decimal_count = result.len() - dot_index;
-        if decimal_count > 10 {
-            result = result[..(result.len() - decimal_count + 10)].to_string();
+fn scientific_parts(value: &KalkFloat, imaginary: bool) -> ScientificNotation {
+    let (negative, digits, exponent) = value.to_sign_string_exp(10, Some(12));
+    match exponent {
+        Some(exponent) => {
+            let mantissa = format!("{}.{}", &digits[..1], &digits[1..])
+                .parse::<f64>()
+                .unwrap_or(0.0);
+            ScientificNotation {
+                value: if negative { -mantissa } else { mantissa },
+                exponent,
+                imaginary,
+            }
         }
+        None => ScientificNotation {
+            value: 0.0,
+            exponent: 0,
+            imaginary,
+        },
     }
+}
 
-    spaced(&result)
+#[cfg(not(feature = "rug"))]
+fn scientific_parts(value: &KalkFloat, imaginary: bool) -> ScientificNotation {
+    let text = format!("{value:e}");
+    let (value, exponent) = text
+        .split_once('e')
+        .map_or((0.0, 0), |(mantissa, exponent)| {
+            (
+                mantissa.parse().unwrap_or(0.0),
+                exponent.parse::<i32>().unwrap_or(0) + 1,
+            )
+        });
+    ScientificNotation {
+        value,
+        exponent,
+        imaginary,
+    }
+}
+
+#[cfg(feature = "rug")]
+pub fn format_number_big(input: &Float) -> String {
+    if input == &0.0 {
+        return "0".into();
+    }
+    if !input.is_finite() {
+        return input.to_string();
+    }
+    let sci = scientific_parts(input, false);
+    if (-8..15).contains(&sci.exponent) {
+        return format_number(input.to_f64());
+    }
+    if (15..=40).contains(&sci.exponent) && input.is_integer() {
+        return spaced(&input.to_integer().unwrap().to_string());
+    }
+    sci.to_string()
 }
 
 #[cfg(not(feature = "rug"))]
 pub fn format_number_big(input: &f64) -> String {
-    format_number(*input)
+    if *input == 0.0 {
+        return "0".into();
+    }
+    if input.is_finite() && (input.abs() < 1e-10 || input.abs() >= 1e40) {
+        scientific_parts(input, false).to_string()
+    } else {
+        format_number(*input)
+    }
 }
 
 fn calculate_vector(
@@ -1303,10 +1381,10 @@ fn calculate_vector(
 
             Ok(KalkValue::Vector(new_values))
         }
-        (KalkValue::Number(_, _, _), KalkValue::Vector(values_rhs)) => {
+        (scalar @ KalkValue::Number(_, _, _), KalkValue::Vector(values_rhs)) => {
             let mut new_values = Vec::new();
             for value in values_rhs {
-                new_values.push(action(y.clone(), value)?);
+                new_values.push(action(scalar.clone(), value)?);
             }
 
             Ok(KalkValue::Vector(new_values))
@@ -1331,75 +1409,67 @@ fn calculate_vector(
     }
 }
 
+fn matrix_columns(rows: &[Vec<KalkValue>]) -> Result<usize, KalkError> {
+    let columns = rows.first().map_or(0, Vec::len);
+    if columns == 0 || rows.iter().any(|row| row.len() != columns) {
+        return Err(KalkError::Expected("a non-empty rectangular matrix".into()));
+    }
+    Ok(columns)
+}
+
 fn calculate_matrix(
     x: KalkValue,
     y: &KalkValue,
     action: &dyn Fn(KalkValue, &KalkValue) -> Result<KalkValue, KalkError>,
 ) -> Result<KalkValue, KalkError> {
-    // Make sure matrix is always first to avoid having to match
-    // different orders in the next match expression.
-    let (x, y) = match (&x, y) {
-        (KalkValue::Matrix(_), KalkValue::Matrix(_)) => (&x, y),
-        (_, KalkValue::Matrix(_)) => (y, &x),
-        _ => (&x, y),
+    let apply = |left: &KalkValue, right: &KalkValue, reverse: bool| {
+        if reverse {
+            action(right.clone(), left)
+        } else {
+            action(left.clone(), right)
+        }
     };
-
-    match (x, y) {
-        (KalkValue::Matrix(rows), KalkValue::Number(_, _, _)) => {
-            let mut new_rows = Vec::new();
-            for row in rows {
-                new_rows.push(Vec::new());
-                for item in row {
-                    new_rows.last_mut().unwrap().push(action(item.clone(), y)?);
-                }
-            }
-
-            Ok(KalkValue::Matrix(new_rows))
+    let (matrix, other, reverse) = match (&x, y) {
+        (KalkValue::Matrix(rows), other) => (rows, other, false),
+        (other, KalkValue::Matrix(rows)) => (rows, other, true),
+        _ => return Err(KalkError::IncompatibleVectorsMatrixes),
+    };
+    let columns = matrix_columns(matrix)?;
+    let result: Result<Vec<Vec<KalkValue>>, KalkError> = match other {
+        KalkValue::Number(_, _, _) => matrix
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|value| apply(value, other, reverse))
+                    .collect()
+            })
+            .collect(),
+        KalkValue::Vector(values) if matrix.len() == values.len() => matrix
+            .iter()
+            .zip(values)
+            .map(|(row, other)| {
+                row.iter()
+                    .map(|value| apply(value, other, reverse))
+                    .collect()
+            })
+            .collect(),
+        KalkValue::Matrix(rows)
+            if matrix.len() == rows.len() && columns == matrix_columns(rows)? =>
+        {
+            matrix
+                .iter()
+                .zip(rows)
+                .map(|(row, other)| {
+                    row.iter()
+                        .zip(other)
+                        .map(|(left, right)| apply(left, right, false))
+                        .collect()
+                })
+                .collect()
         }
-        (KalkValue::Matrix(rows), KalkValue::Vector(values_rhs)) => {
-            if rows.len() != values_rhs.len() {
-                return Err(KalkError::IncompatibleVectorsMatrixes);
-            }
-
-            let mut new_rows = Vec::new();
-            for (i, row) in rows.iter().enumerate() {
-                new_rows.push(Vec::new());
-                for value in row {
-                    new_rows
-                        .last_mut()
-                        .unwrap()
-                        .push(action(value.clone(), &values_rhs[i])?)
-                }
-            }
-
-            Ok(KalkValue::Matrix(new_rows))
-        }
-        (KalkValue::Matrix(rows), KalkValue::Matrix(rows_rhs)) => {
-            if rows.len() != rows_rhs.len()
-                || rows.first().unwrap().len() != rows_rhs.first().unwrap().len()
-            {
-                return Err(KalkError::IncompatibleVectorsMatrixes);
-            }
-
-            let mut new_rows = Vec::new();
-            for (i, row) in rows.iter().enumerate() {
-                new_rows.push(Vec::new());
-                for (j, value) in row.iter().enumerate() {
-                    new_rows
-                        .last_mut()
-                        .unwrap()
-                        .push(action(value.clone(), &rows_rhs[i][j])?)
-                }
-            }
-
-            Ok(KalkValue::Matrix(new_rows))
-        }
-        _ => Err(KalkError::IncompatibleTypesForOperation(
-            String::from("matrix operation"),
-            x.get_type_name(),
-            y.get_type_name(),
-        )),
-    }
+        _ => return Err(KalkError::IncompatibleVectorsMatrixes),
+    };
+    result.map(KalkValue::Matrix)
 }
 
 fn spaced(number_str: &str) -> String {
@@ -1446,26 +1516,73 @@ fn spaced(number_str: &str) -> String {
     new_str.chars().rev().collect::<String>()
 }
 
-fn calculate_unit(
+fn additive_unit(
+    left: Option<&String>,
+    right: Option<&String>,
+) -> Result<Option<String>, KalkError> {
+    match (left, right) {
+        (Some(a), Some(b)) if a != b => Err(KalkError::InvalidUnit),
+        _ => Ok(left.or(right).cloned()),
+    }
+}
+
+fn additive_rhs(
     context: &mut crate::interpreter::Context,
     left: &KalkValue,
     right: KalkValue,
-) -> Option<KalkValue> {
-    if let (KalkValue::Number(_, _, unit_left), KalkValue::Number(real_right, imaginary_right, _)) =
-        (left, &right)
-    {
-        if left.has_unit() && right.has_unit() {
-            right.convert_to_unit(context, unit_left.as_ref().unwrap())
-        } else {
-            Some(KalkValue::Number(
-                real_right.clone(),
-                imaginary_right.clone(),
-                unit_left.clone(),
-            ))
-        }
-    } else {
-        None
+) -> Result<KalkValue, KalkError> {
+    match (left.get_unit(), right.get_unit()) {
+        (Some(a), Some(b)) if a != b => right
+            .convert_to_unit(context, a)
+            .ok_or(KalkError::InvalidUnit),
+        _ => Ok(right),
     }
+}
+
+// Unit declarations use atomic identifiers. Composite display units generated
+// here contain '*' and signed integer '^' exponents, so chained arithmetic
+// can merge them without conflating unlike dimensions.
+fn combine_units(
+    left: Option<&str>,
+    right: Option<&str>,
+    right_power: i32,
+) -> Result<Option<String>, KalkError> {
+    let mut powers = std::collections::BTreeMap::<&str, i32>::new();
+    for (unit, multiplier) in [(left, 1), (right, right_power)] {
+        for term in unit.into_iter().flat_map(|u| u.split('*')) {
+            let (name, exponent) = match term.rsplit_once('^') {
+                Some((name, exponent)) => (
+                    name,
+                    exponent
+                        .parse::<i32>()
+                        .map_err(|_| KalkError::InvalidUnit)?,
+                ),
+                None => (term, 1),
+            };
+            let current = powers.entry(name).or_default();
+            *current = current
+                .checked_add(
+                    exponent
+                        .checked_mul(multiplier)
+                        .ok_or(KalkError::InvalidUnit)?,
+                )
+                .ok_or(KalkError::InvalidUnit)?;
+        }
+    }
+    let display = powers
+        .into_iter()
+        .filter_map(|(name, exponent)| match exponent {
+            0 => None,
+            1 => Some(name.to_string()),
+            _ => Some(format!("{name}^{exponent}")),
+        })
+        .collect::<Vec<_>>()
+        .join("*");
+    Ok(if display.is_empty() {
+        None
+    } else {
+        Some(display)
+    })
 }
 
 #[cfg(not(feature = "rug"))]
@@ -1633,8 +1750,8 @@ mod tests {
             let actual_result = KalkValue::Number(float!(a.0), float!(a.1), None)
                 .div_without_unit(&KalkValue::Number(float!(b.0), float!(b.1), None))
                 .unwrap();
-            assert_eq!(actual_result.to_f64(), expected_result.0);
-            assert_eq!(actual_result.imaginary_to_f64(), expected_result.1);
+            assert!(cmp(actual_result.to_f64(), expected_result.0));
+            assert!(cmp(actual_result.imaginary_to_f64(), expected_result.1));
         }
     }
 
@@ -1707,9 +1824,9 @@ mod tests {
             (float!(0.000000001), float!(1.0), "10^-9 + i ≈ i"),
             (float!(-1.0), float!(0.000000001), "-1 + 10^-9 i ≈ -1"),
             (float!(0.000000001), float!(-1.0), "10^-9 - i ≈ -i"),
-            (float!(10e-17), float!(1.0), "i"),
-            (float!(1.0), float!(10e-17), "1"),
-            (float!(10e-16), float!(0.0), "0"),
+            (float!(10e-17), float!(1.0), "10^-16 + i ≈ i"),
+            (float!(1.0), float!(10e-17), "1 + 10^-16 i ≈ 1"),
+            (float!(10e-16), float!(0.0), "10^-15 ≈ 0"),
             (float!(3.00000000004), float!(0.0), "3"),
         ];
         for (real, imaginary, output) in in_out {
@@ -1722,14 +1839,12 @@ mod tests {
     #[test]
     fn test_eng_mode() {
         let in_out = vec![
-            
             (0.0, 0, false, "0"),
             // Tests the rem_euclid implementation (Negative exponent)
-            (1.23, -1, false, "123×10^-3"),  
-            (1.23, -2, false, "12.3×10^-3"), 
-            (1.23, -3, false, "1.23×10^-3"), 
+            (1.23, -1, false, "123×10^-3"),
+            (1.23, -2, false, "12.3×10^-3"),
+            (1.23, -3, false, "1.23×10^-3"),
             (1.23, -4, false, "123×10^-6"),
-
             // Positive Exponents
             (1.23, 0, false, "1.23×10^0"),
             (1.23, 1, false, "12.3×10^0"),
@@ -1746,14 +1861,13 @@ mod tests {
             (-1.23, 4, false, "-12.3×10^3"),
             (-1.23, 5, false, "-123×10^3"),
             (-1.23, 6, false, "-1.23×10^6"),
-            
             // Imaginary Numbers
             (5.0, 0, true, "5×10^0 i"),
             (5.0, 1, true, "50×10^0 i"),
             (5.0, 2, true, "500×10^0 i"),
             (5.0, 3, true, "5×10^3 i"),
-            (1.23,0, true, "1.23×10^0 i"),
-            (0.0, 0, true, "0i")
+            (1.23, 0, true, "1.23×10^0 i"),
+            (0.0, 0, true, "0i"),
         ];
         for (value, exponent, imaginary, output) in in_out {
             let sci = ScientificNotation {

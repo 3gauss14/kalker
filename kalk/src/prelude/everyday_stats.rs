@@ -162,7 +162,7 @@ fn matching_lengths(left: &[KalkFloat], right: &[KalkFloat]) -> Result<(), KalkE
 
 pub fn wmean(input: KalkValue, weights: KalkValue) -> Result<KalkValue, KalkError> {
     let values = vector(input)?;
-    let mut weights = vector(weights)?;
+    let weights = vector(weights)?;
     matching_lengths(&values, &weights)?;
     if weights.iter().any(|w| w < &0.0) {
         return Err(KalkError::Expected("nonnegative weights".into()));
@@ -171,39 +171,48 @@ pub fn wmean(input: KalkValue, weights: KalkValue) -> Result<KalkValue, KalkErro
     if weight_scale == 0.0 {
         return Err(KalkError::Expected("at least one positive weight".into()));
     }
-    for w in &mut weights {
-        *w = w.clone() / weight_scale.clone();
-    }
-    let total = compensated_sum(weights.iter().cloned());
-    let mut scale = float!(0);
-    for (x, w) in values.iter().zip(&weights) {
-        if w != &0.0 {
-            let abs = x.clone().abs();
-            if abs > scale {
-                scale = abs;
+    #[cfg(not(feature = "rug"))]
+    return output(super::everyday_vectors::binary64_weighted_mean(
+        &values, &weights,
+    ));
+
+    #[cfg(feature = "rug")]
+    {
+        let mut weights = weights;
+        for w in &mut weights {
+            *w = w.clone() / weight_scale.clone();
+        }
+        let total = compensated_sum(weights.iter().cloned());
+        let mut scale = float!(0);
+        for (x, w) in values.iter().zip(&weights) {
+            if w != &0.0 {
+                let abs = x.clone().abs();
+                if abs > scale {
+                    scale = abs;
+                }
             }
         }
+        if scale == 0.0 {
+            return output(scale);
+        }
+        let sum = compensated_sum(
+            values
+                .into_iter()
+                .zip(weights)
+                .filter(|(_, w)| w != &0.0)
+                .map(|(x, w)| (x / scale.clone()) * w),
+        );
+        let mean = sum / total;
+        // The true normalized mean is in [-1,1]; a rounding error must not overflow.
+        let mean = if mean < -1.0 {
+            float!(-1)
+        } else if mean > 1.0 {
+            float!(1)
+        } else {
+            mean
+        };
+        output(mean * scale)
     }
-    if scale == 0.0 {
-        return output(scale);
-    }
-    let sum = compensated_sum(
-        values
-            .into_iter()
-            .zip(weights)
-            .filter(|(_, w)| w != &0.0)
-            .map(|(x, w)| (x / scale.clone()) * w),
-    );
-    let mean = sum / total;
-    // The true normalized mean is in [-1,1]; a rounding error must not overflow.
-    let mean = if mean < -1.0 {
-        float!(-1)
-    } else if mean > 1.0 {
-        float!(1)
-    } else {
-        mean
-    };
-    output(mean * scale)
 }
 
 /// Pearson correlation. Constant vectors have no defined correlation.

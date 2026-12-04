@@ -53,9 +53,26 @@ pub fn lambertw_branch(x: KalkValue, branch: KalkValue) -> Result<KalkValue, Kal
         ));
     }
 
-    let branch_point = -1.0 / E;
-    if z.im == 0.0 && z.re >= branch_point && (k == 0 || (k == -1 && z.re < 0.0)) {
-        return Ok(KalkValue::from(real_lambertw(z.re, k)));
+    if z.im == 0.0 && (k == 0 || (k == -1 && z.re < 0.0)) {
+        let distance = shifted_e_times(z.re);
+        if distance >= 0.0 {
+            return Ok(KalkValue::from(real_lambertw(z.re, k)));
+        }
+        // On the upper lip of the real cut the two adjacent branches
+        // are conjugate here. Use the expansion directly because the
+        // logarithmic residual is ill-conditioned at the branch point.
+        if distance > -2.0e-7 {
+            let p = C::new(
+                0.0,
+                (-2.0 * distance).sqrt() * if k == 0 { 1.0 } else { -1.0 },
+            );
+            let one = C::from(1.0);
+            let w = -one
+                + p * (one
+                    + p * (C::from(-1.0 / 3.0)
+                        + p * (C::from(11.0 / 72.0) - p * C::from(43.0 / 540.0))));
+            return Ok(KalkValue::Number(float!(w.re), float!(w.im), None));
+        }
     }
     if z == C::from(0.0) {
         return Err(KalkError::EvaluationError(
@@ -76,9 +93,6 @@ fn shifted_e_times(x: f64) -> f64 {
 }
 
 fn real_lambertw(x: f64, k: i32) -> f64 {
-    if x == -1.0 / E {
-        return -1.0;
-    }
     let distance = shifted_e_times(x);
     if distance < 2.0e-7 {
         let p = (2.0 * distance).sqrt() * if k == 0 { 1.0 } else { -1.0 };
@@ -389,6 +403,11 @@ fn erfc_positive(x: f64) -> f64 {
 
 #[cfg(not(feature = "rug"))]
 fn inverse_erf64(x: f64) -> f64 {
+    // erfinv(x) = sqrt(pi)/2*x + O(x^3). Near zero the cubic is
+    // below binary64 rounding error, including for subnormals.
+    if x.abs() < 1e-8 {
+        return x * 0.886226925452758;
+    }
     // Invert the complement near |x|=1 so erf rounding does not flatten the tail.
     let a = x.abs();
     let use_erfc = a > 0.5;
@@ -479,7 +498,12 @@ mod tests {
         known_lambert(0.0, 1.0, -1, (-1.089648913877781, -2.766362603273869));
         known_lambert(-1.0, 0.0, 0, (-0.3181315052047641, 1.3372357014306895));
         known_lambert(-1.0, 0.0, -1, (-0.3181315052047641, -1.3372357014306895));
-        known_lambert(-1.0 / std::f64::consts::E, 0.0, 0, (-1.0, 0.0));
+        known_lambert(
+            -1.0 / std::f64::consts::E,
+            0.0,
+            0,
+            (-1.0, 8.220079714836618e-9),
+        );
     }
 
     #[test]

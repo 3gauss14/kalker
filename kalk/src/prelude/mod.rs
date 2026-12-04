@@ -1,6 +1,7 @@
 #![allow(clippy::redundant_clone)] // giving false flags
 use crate::errors::KalkError;
 use crate::kalk_value::KalkValue;
+use crate::{as_number_or_return, float};
 use lazy_static::lazy_static;
 use std::collections::HashMap;
 use FuncType::*;
@@ -235,6 +236,74 @@ pub fn is_constant(identifier: &str) -> bool {
     CONSTANTS.contains_key(identifier)
 }
 
+/// Keep the public constant-name table for parser compatibility, but compute
+/// the value in the active numeric backend when evaluating the constant.
+pub(crate) fn constant_value(identifier: &str, precision: u32) -> Option<KalkValue> {
+    #[cfg(feature = "rug")]
+    {
+        use rug::{float::Constant, Float};
+        let precision = precision.max(2);
+        let value = match identifier {
+            "pi" => Float::with_val(precision, Constant::Pi),
+            "tau" => Float::with_val(precision, Constant::Pi) * 2,
+            "e" => Float::with_val(precision, 1).exp(),
+            "phi" => (Float::with_val(precision, 5).sqrt() + 1) / 2,
+            _ => return None,
+        };
+        Some(KalkValue::Number(
+            value,
+            Float::with_val(precision, 0),
+            None,
+        ))
+    }
+    #[cfg(not(feature = "rug"))]
+    {
+        let _ = precision;
+        CONSTANTS.get(identifier).copied().map(KalkValue::from)
+    }
+}
+
+/// Validate arguments to the signed 32-bit bitwise operators consistently.
+fn bit_integer(value: KalkValue) -> Result<i32, KalkError> {
+    let (real, im, unit) = as_number_or_return!(value);
+    if im != 0.0 {
+        return Err(KalkError::ExpectedReal);
+    }
+    if unit.is_some() {
+        return Err(KalkError::InvalidUnit);
+    }
+    if !real.is_finite()
+        || real < f64::from(i32::MIN)
+        || real > f64::from(i32::MAX)
+        || real.clone().fract() != 0.0
+    {
+        return Err(KalkError::Expected("a signed 32-bit integer".into()));
+    }
+    Ok(crate::primitive!(real) as i32)
+}
+
+fn gamma_argument(
+    value: KalkValue,
+    shift: bool,
+) -> Result<crate::kalk_value::KalkFloat, KalkError> {
+    let (real, imaginary, unit) = as_number_or_return!(value);
+    if imaginary != 0.0 {
+        return Err(KalkError::ExpectedReal);
+    }
+    if unit.is_some() {
+        return Err(KalkError::InvalidUnit);
+    }
+    if !real.is_finite() {
+        return Err(KalkError::Expected("a finite real argument".into()));
+    }
+    if real <= (if shift { -1.0 } else { 0.0 }) && real.clone().fract() == 0.0 {
+        return Err(KalkError::EvaluationError(
+            "gamma has a pole at this argument".into(),
+        ));
+    }
+    Ok(real)
+}
+
 pub fn call_unary_func(
     context: &mut interpreter::Context,
     name: &str,
@@ -314,25 +383,56 @@ pub mod funcs {
 
     #[cfg(not(feature = "rug"))]
     pub use super::regular::funcs::*;
-    use super::special_funcs::factorial;
     #[cfg(feature = "rug")]
     pub use super::with_rug::funcs::*;
     use crate::{
         as_number_or_return, as_vector_or_return, errors::KalkError, float, kalk_value::KalkValue,
     };
 
-    pub fn abs(x: KalkValue) -> Result<KalkValue, KalkError> {
-        let has_imaginary = x.has_imaginary();
-        let (real, imaginary, unit) = as_number_or_return!(x);
-        if has_imaginary {
-            // |z| = sqrt(a² + b²)
-            let a = real.clone() * real;
-            let b = imaginary.clone() * imaginary;
+    pub fn bitcmp(x: KalkValue) -> Result<KalkValue, KalkError> {
+        Ok(KalkValue::from(!super::bit_integer(x)?))
+    }
 
-            sqrt(KalkValue::Number(a + b, float!(0), unit))
-        } else {
-            Ok(KalkValue::Number(real.abs(), float!(0), unit))
+    pub fn bitand(x: KalkValue, y: KalkValue) -> Result<KalkValue, KalkError> {
+        Ok(KalkValue::from(
+            super::bit_integer(x)? & super::bit_integer(y)?,
+        ))
+    }
+
+    pub fn bitor(x: KalkValue, y: KalkValue) -> Result<KalkValue, KalkError> {
+        Ok(KalkValue::from(
+            super::bit_integer(x)? | super::bit_integer(y)?,
+        ))
+    }
+
+    pub fn bitxor(x: KalkValue, y: KalkValue) -> Result<KalkValue, KalkError> {
+        Ok(KalkValue::from(
+            super::bit_integer(x)? ^ super::bit_integer(y)?,
+        ))
+    }
+
+    pub fn bitshift(x: KalkValue, y: KalkValue) -> Result<KalkValue, KalkError> {
+        let x = super::bit_integer(x)?;
+        let shift = super::bit_integer(y)?;
+        if !(-31..=31).contains(&shift) {
+            return Err(KalkError::Expected(
+                "a shift count between -31 and 31".into(),
+            ));
         }
+        Ok(KalkValue::from(if shift < 0 {
+            x >> shift.unsigned_abs()
+        } else {
+            x << shift
+        }))
+    }
+
+    pub fn abs(x: KalkValue) -> Result<KalkValue, KalkError> {
+        let (real, imaginary, unit) = as_number_or_return!(x);
+        #[cfg(not(feature = "rug"))]
+        let magnitude = real.hypot(imaginary);
+        #[cfg(feature = "rug")]
+        let magnitude = real.hypot(&imaginary);
+        Ok(KalkValue::Number(magnitude, float!(0), unit))
     }
 
     pub fn acos(x: KalkValue) -> Result<KalkValue, KalkError> {
@@ -586,11 +686,43 @@ pub mod funcs {
     pub fn cot(x: KalkValue) -> Result<KalkValue, KalkError> {
         let (real, imaginary, _) = as_number_or_return!(x);
 
-        let a = real * 2f64;
-        let b = imaginary * 2f64;
+        if imaginary == 0f64 {
+            return Ok(KalkValue::Number(float!(1) / real.tan(), float!(0), None));
+        }
+
+        let sin = real.clone().sin();
+        let cos = real.cos();
+        let abs_imaginary = imaginary.clone().abs();
+        if abs_imaginary <= 1f64 {
+            // cos(x + iy) / sin(x + iy) has denominator sin²(x) + sinh²(y).
+            // Normalize first so neither square underflows near the poles.
+            let sinh = imaginary.sinh();
+            let abs_sin = sin.clone().abs();
+            let scale = if abs_sin > sinh.clone().abs() {
+                abs_sin
+            } else {
+                sinh.clone().abs()
+            };
+            let u = sin / scale.clone();
+            let v = sinh / scale.clone();
+            let sum_squares = u.clone() * u.clone() + v.clone() * v.clone();
+            let cosh = abs_imaginary.cosh();
+            return Ok(KalkValue::Number(
+                (u * cos / sum_squares.clone()) / scale.clone(),
+                (-v * cosh / sum_squares) / scale,
+                None,
+            ));
+        }
+
+        // Divide numerator and denominator by exp(2|y|) before evaluating.
+        let t = (abs_imaginary * -2f64).exp();
+        let one_minus_t = float!(1) - t.clone();
+        let denominator =
+            one_minus_t.clone() * one_minus_t + t.clone() * 4f64 * sin.clone() * sin.clone();
+        let sign = if imaginary < 0f64 { 1f64 } else { -1f64 };
         Ok(KalkValue::Number(
-            -a.clone().sin() / (a.clone().cos() - b.clone().cosh()),
-            b.clone().sinh() / (a.cos() - b.cosh()),
+            t.clone() * 4f64 * sin * cos / denominator.clone(),
+            (float!(1) - t.clone() * t) * sign / denominator,
             None,
         ))
     }
@@ -651,78 +783,69 @@ pub mod funcs {
         Ok(KalkValue::Number(real.fract(), imaginary.fract(), unit))
     }
 
-    pub fn gcd(x: KalkValue, y: KalkValue) -> Result<KalkValue, KalkError> {
-        let (real, imaginary, unit) = as_number_or_return!(x.clone());
-        let (real_rhs, imaginary_rhs, _) = as_number_or_return!(y.clone());
+    type Gaussian = (i128, i128);
 
-        // Find the norm of a Gaussian integer
-        fn norm(x: KalkValue) -> Result<KalkValue, KalkError> {
-            let (real, imaginary, unit) = as_number_or_return!(x);
-            Ok(KalkValue::Number(
-                (real.clone() * real) + (imaginary.clone() * imaginary),
-                float!(0),
-                unit,
-            ))
+    fn gaussian(value: KalkValue) -> Result<Gaussian, KalkError> {
+        let (re, im, unit) = as_number_or_return!(value);
+        const LIMIT: f64 = 9_007_199_254_740_991.0;
+        if unit.is_some() {
+            return Err(KalkError::InvalidUnit);
         }
-
-        if x.has_imaginary() || y.has_imaginary() {
-            if real.fract() != 0f64
-                || real_rhs.fract() != 0f64
-                || imaginary.fract() != 0f64
-                || imaginary_rhs.fract() != 0f64
+        for part in [&re, &im] {
+            if !part.is_finite()
+                || part < &-LIMIT
+                || part > &LIMIT
+                || (*part).clone().fract() != 0.0
             {
-                // Not a Gaussian integer!
-                return Err(KalkError::Expected(String::from("a gaussian integer")));
+                return Err(KalkError::Expected(
+                    "a Gaussian integer with components of magnitude <= 2^53 - 1".into(),
+                ));
             }
-
-            // Partially derived from:
-            // https://stackoverflow.com/a/52692832
-
-            let a;
-            let b;
-
-            // Ensure a > b
-            if norm(x.clone())?.values().0 < norm(y.clone())?.values().0 {
-                a = y;
-                b = x;
-            } else {
-                a = x;
-                b = y;
-            }
-
-            let (b_real, b_imaginary, b_unit) = as_number_or_return!(b.clone());
-            let (c_real, c_imaginary, c_unit) =
-                as_number_or_return!(a.clone().div_without_unit(&b)?);
-            if c_imaginary.clone().fract() == 0f64 {
-                Ok(KalkValue::Number(b_real.abs(), b_imaginary, b_unit))
-            } else {
-                let rounded_c = KalkValue::Number(c_real.round(), c_imaginary.round(), c_unit);
-                gcd(
-                    a.sub_without_unit(&b.clone().mul_without_unit(&rounded_c)?)?,
-                    b,
-                )
-            }
-        } else {
-            if real < 0f64 || real_rhs < 0f64 {
-                return gcd(
-                    KalkValue::Number(real.abs(), float!(0), unit.clone()),
-                    KalkValue::Number(real_rhs.abs(), float!(0), unit),
-                );
-            }
-
-            // Euclidean GCD algorithm, but with modulus
-            let mut x_a = real;
-            let mut y_a = real_rhs;
-            while !y_a.eq(&0f64) {
-                let t = y_a.clone();
-                y_a = x_a % y_a;
-                x_a = t;
-            }
-
-            // Usually we'd need to return max(x, -x), but since we've handled negative
-            // values above, that is unnecessary.
-            Ok(KalkValue::Number(x_a, float!(0), unit))
         }
+        Ok((crate::primitive!(re) as i128, crate::primitive!(im) as i128))
+    }
+
+    fn canonical_gaussian((mut re, mut im): Gaussian) -> Gaussian {
+        if re == 0 && im == 0 {
+            return (0, 0);
+        }
+        // Choose the unique associate with positive real and nonnegative
+        // imaginary part.
+        while re <= 0 || im < 0 {
+            (re, im) = (-im, re);
+        }
+        (re, im)
+    }
+
+    fn gaussian_gcd(mut a: Gaussian, mut b: Gaussian) -> Gaussian {
+        fn nearest(mut numerator: i128, denominator: i128) -> i128 {
+            let sign = numerator.signum();
+            numerator = numerator.abs();
+            (numerator / denominator + i128::from(2 * (numerator % denominator) >= denominator))
+                * sign
+        }
+        while b != (0, 0) {
+            let norm = b.0 * b.0 + b.1 * b.1;
+            let qr = nearest(a.0 * b.0 + a.1 * b.1, norm);
+            let qi = nearest(a.1 * b.0 - a.0 * b.1, norm);
+            let remainder = (a.0 - (b.0 * qr - b.1 * qi), a.1 - (b.0 * qi + b.1 * qr));
+            (a, b) = (b, remainder);
+        }
+        canonical_gaussian(a)
+    }
+
+    fn gaussian_value((re, im): Gaussian) -> Result<KalkValue, KalkError> {
+        #[cfg(not(feature = "rug"))]
+        if re.abs() >= (1_i128 << 53) || im.abs() >= (1_i128 << 53) {
+            return Err(KalkError::EvaluationError(
+                "Gaussian integer exceeds the exact binary64 range".into(),
+            ));
+        }
+        Ok(KalkValue::Number(float!(re), float!(im), None))
+    }
+
+    pub fn gcd(x: KalkValue, y: KalkValue) -> Result<KalkValue, KalkError> {
+        gaussian_value(gaussian_gcd(gaussian(x)?, gaussian(y)?))
     }
 
     pub fn im(x: KalkValue) -> Result<KalkValue, KalkError> {
@@ -752,18 +875,21 @@ pub mod funcs {
         }
     }
 
-    //              ⎛           ⎞
-    //              ⎜    ⎜a⎜    ⎟
-    // lcm(a, b) =  ⎜ ───────── ⎟ × ⎜b⎜
-    //              ⎜ gcd(a, b) ⎟
-    //              ⎝           ⎠
     pub fn lcm(x: KalkValue, y: KalkValue) -> Result<KalkValue, KalkError> {
-        let (real, imaginary, unit) = as_number_or_return!(x.clone());
-        let (real_rhs, imaginary_rhs, unit_rhs) = as_number_or_return!(y.clone());
-        let gcd = gcd(x, y)?;
-        let absx = KalkValue::Number(real.abs(), imaginary, unit);
-        let absy = KalkValue::Number(real_rhs.abs(), imaginary_rhs, unit_rhs);
-        absx.div_without_unit(&gcd)?.mul_without_unit(&absy)
+        let a = gaussian(x)?;
+        let b = gaussian(y)?;
+        if a == (0, 0) || b == (0, 0) {
+            return gaussian_value((0, 0));
+        }
+
+        let g = gaussian_gcd(a, b);
+        let norm = g.0 * g.0 + g.1 * g.1;
+        let qr = (a.0 * g.0 + a.1 * g.1) / norm;
+        let qi = (a.1 * g.0 - a.0 * g.1) / norm;
+        gaussian_value(canonical_gaussian((
+            qr * b.0 - qi * b.1,
+            qr * b.1 + qi * b.0,
+        )))
     }
 
     pub fn log(x: KalkValue) -> Result<KalkValue, KalkError> {
@@ -861,6 +987,12 @@ pub mod funcs {
     }
 
     pub fn nth_root(x: KalkValue, n: KalkValue) -> Result<KalkValue, KalkError> {
+        let (re, im, _) = as_number_or_return!(n.clone());
+        if re == 0.0 && im == 0.0 {
+            return Err(KalkError::EvaluationError(
+                "the root index must not be zero".into(),
+            ));
+        }
         x.pow_without_unit(&KalkValue::from(1f64).div_without_unit(&n)?)
     }
 
@@ -1125,42 +1257,115 @@ pub mod funcs {
         }
     }
 
-    pub fn determinant(x: KalkValue) -> Result<KalkValue, KalkError> {
-        if let KalkValue::Matrix(rows) = x {
-            if rows.len() != rows.first().unwrap().len() {
-                Err(KalkError::IncompatibleVectorsMatrixes)
-            } else {
-                // Base case 
-                if rows.len() == 1 {
-                    return Ok(rows[0][0].clone())
-                }
-                // Perform co-factor expansion along the first row
-                let mut sum = KalkValue::Number(float!(0), float!(0), None);
-                for i in 0..rows[0].len() {
-                    // Select the Minor matrix
-                    let mut minor: Vec<Vec<KalkValue>> = Vec::new();
-                    // Exclude the first row
-                    for row in &rows[1..] {
-                        let mut new_row: Vec<KalkValue> = Vec::new();
-                        for (col, value) in row.iter().enumerate() {
-                            if col == i { continue; } // Exclude the ith column
-                            new_row.push(value.clone());
-                        }
-                        minor.push(new_row);
+    // Use fraction-free elimination where small integral inputs allow exact
+    // products in i128. Overflow hands control back to the numeric backend.
+    fn integral_determinant(a: &[Vec<KalkValue>]) -> Option<i128> {
+        let n = a.len();
+        let mut m = Vec::with_capacity(n);
+        for row in a {
+            let mut numbers = Vec::with_capacity(n);
+            for entry in row {
+                match entry {
+                    KalkValue::Number(re, im, None)
+                        if *im == 0f64
+                            && *re == re.clone().trunc()
+                            && re.clone().abs() <= 9_007_199_254_740_991f64 =>
+                    {
+                        numbers.push(crate::primitive!(re.clone()) as i128);
                     }
-                    // I have no idea what the name of this bit is
-                    let other_cofactor_part = KalkValue::Number(float!(-1), float!(0), None).pow_without_unit(&KalkValue::Number(float!(i + 1 + 1), float!(0), None))?;
-                    let cofactor = determinant(KalkValue::Matrix(minor))?.mul_without_unit(&other_cofactor_part)?;
-
-                    sum = sum.add_without_unit(&rows[0][i].clone().mul_without_unit(&cofactor)?)?;
+                    _ => return None,
                 }
-                Ok(sum)
             }
+            m.push(numbers);
+        }
+
+        let mut sign = 1i128;
+        let mut previous = 1i128;
+        for col in 0..n - 1 {
+            let Some(pivot_row) = (col..n).find(|&row| m[row][col] != 0) else {
+                return Some(0);
+            };
+            if pivot_row != col {
+                m.swap(pivot_row, col);
+                sign = -sign;
+            }
+
+            let pivot = m[col][col];
+            for row in col + 1..n {
+                for j in col + 1..n {
+                    let product = m[row][j].checked_mul(pivot)?;
+                    let cross_product = m[row][col].checked_mul(m[col][j])?;
+                    let numerator = product.checked_sub(cross_product)?;
+                    m[row][j] = numerator.checked_div(previous)?;
+                }
+                m[row][col] = 0;
+            }
+            previous = pivot;
+        }
+        m[n - 1][n - 1].checked_mul(sign)
+    }
+
+    pub fn determinant(x: KalkValue) -> Result<KalkValue, KalkError> {
+        let mut a = match x {
+            KalkValue::Matrix(rows) => rows,
+            other => {
+                return Err(KalkError::UnexpectedType(
+                    other.get_type_name(),
+                    vec!["matrix".into()],
+                ))
+            }
+        };
+        let n = a.len();
+        if n == 0 || a.iter().any(|row| row.len() != n) {
+            return Err(KalkError::Expected("a nonempty square matrix".into()));
+        }
+        for entry in a.iter().flatten() {
+            match entry {
+                KalkValue::Number(re, im, None) if re.is_finite() && im.is_finite() => (),
+                KalkValue::Number(_, _, Some(_)) => return Err(KalkError::InvalidUnit),
+                _ => return Err(KalkError::Expected("finite numeric matrix entries".into())),
+            }
+        }
+        if let Some(exact) = integral_determinant(&a) {
+            return Ok(KalkValue::Number(float!(exact), float!(0), None));
+        }
+        let mut result = KalkValue::from(1.0);
+        let mut negative = false;
+        // Partial-pivoted elimination takes cubic work and supports complex entries.
+        for col in 0..n {
+            let mut pivot_row = col;
+            let mut magnitude = abs(a[col][col].clone())?.to_float();
+            for row in (col + 1)..n {
+                let candidate = abs(a[row][col].clone())?.to_float();
+                if candidate > magnitude {
+                    pivot_row = row;
+                    magnitude = candidate;
+                }
+            }
+            if magnitude == 0.0 {
+                return Ok(KalkValue::from(0.0));
+            }
+            if pivot_row != col {
+                a.swap(pivot_row, col);
+                negative = !negative;
+            }
+
+            let pivot = a[col][col].clone();
+            result = result.mul_without_unit(&pivot)?;
+            for row in (col + 1)..n {
+                let factor = a[row][col].clone().div_without_unit(&pivot)?;
+                for j in (col + 1)..n {
+                    let updated = a[row][j]
+                        .clone()
+                        .sub_without_unit(&a[col][j].clone().mul_without_unit(&factor)?)?;
+                    a[row][j] = updated;
+                }
+            }
+        }
+        if negative {
+            KalkValue::from(-1.0).mul_without_unit(&result)
         } else {
-            Err(KalkError::UnexpectedType(
-                x.get_type_name(),
-                vec![String::from("matrix")],
-            ))
+            Ok(result)
         }
     }
 
@@ -1169,14 +1374,79 @@ pub mod funcs {
         Ok(KalkValue::Number(real.trunc(), imaginary.trunc(), unit))
     }
 
+    fn combination_argument(x: KalkValue) -> Result<u64, KalkError> {
+        let (re, im, unit) = as_number_or_return!(x);
+        if im != 0.0 {
+            return Err(KalkError::ExpectedReal);
+        }
+        if unit.is_some() {
+            return Err(KalkError::InvalidUnit);
+        }
+        if !re.is_finite() || re < 0.0 || re > 9_007_199_254_740_991.0 || re.clone().fract() != 0.0
+        {
+            return Err(KalkError::Expected(
+                "a nonnegative integer <= 2^53 - 1".into(),
+            ));
+        }
+        Ok(crate::primitive!(re) as u64)
+    }
+
+    fn discrete_arrangements(
+        x: KalkValue,
+        y: KalkValue,
+        combinations: bool,
+    ) -> Result<KalkValue, KalkError> {
+        let (n, k) = (combination_argument(x)?, combination_argument(y)?);
+        if k > n {
+            return Err(KalkError::Expected(
+                "a selection size no greater than the population".into(),
+            ));
+        }
+        let k = if combinations { k.min(n - k) } else { k };
+        if k > 1_000_000 {
+            return Err(KalkError::Expected(
+                "at most 1,000,000 multiplicative factors".into(),
+            ));
+        }
+
+        let mut exact = Some(1_u128);
+        let mut result = float!(1);
+        for i in 1..=k {
+            let term = n - k + i;
+            if let Some(integer) = exact {
+                exact = integer.checked_mul(u128::from(term)).map(|product| {
+                    if combinations {
+                        product / u128::from(i)
+                    } else {
+                        product
+                    }
+                });
+                if exact.is_some() {
+                    continue;
+                }
+                result = float!(integer);
+            }
+            result *= if combinations {
+                float!(term) / float!(i)
+            } else {
+                float!(term)
+            };
+            if !result.is_finite() {
+                return Err(KalkError::EvaluationError(
+                    "combinatorial result is outside the numeric range".into(),
+                ));
+            }
+        }
+        let result = exact.map_or_else(|| result.round(), |integer| float!(integer));
+        Ok(KalkValue::Number(result, float!(0), None))
+    }
+
     pub fn ncr(x: KalkValue, y: KalkValue) -> Result<KalkValue, KalkError> {
-        factorial(x.clone())?.div_without_unit(
-            &factorial(y.clone())?.mul_without_unit(&factorial(x.sub_without_unit(&y)?)?)?,
-        )
+        discrete_arrangements(x, y, true)
     }
 
     pub fn npr(x: KalkValue, y: KalkValue) -> Result<KalkValue, KalkError> {
-        factorial(x.clone())?.div_without_unit(&factorial(x.sub_without_unit(&y)?)?)
+        discrete_arrangements(x, y, false)
     }
 
     fn multiply_with_i(z: KalkValue) -> Result<KalkValue, KalkError> {
@@ -1242,10 +1512,10 @@ mod tests {
             (gcd, ((30f64, 0f64), (18f64, 0f64)), (6f64, 0f64)),
             (gcd, ((5f64, 0f64), (2f64, 1f64)), (2f64, 1f64)),
             (gcd, ((18f64, 4f64), (30f64, 0f64)), (4f64, 2f64)),
-            (gcd, ((3f64, 1f64), (1f64, -1f64)), (1f64, -1f64)),
+            (gcd, ((3f64, 1f64), (1f64, -1f64)), (1f64, 1f64)),
             (gcd, ((12f64, -8f64), (6f64, 4f64)), (2f64, 0f64)),
             (lcm, ((12f64, -8f64), (6f64, 4f64)), (52f64, 0f64)),
-            (lcm, ((1f64, -2f64), (3f64, 1f64)), (5f64, -5f64)),
+            (lcm, ((1f64, -2f64), (3f64, 1f64)), (5f64, 5f64)),
         ];
 
         for (i, (func, input, expected_output)) in in_out.iter().enumerate() {
@@ -1332,7 +1602,7 @@ mod tests {
     }
 
     #[test]
-    fn test_trace() -> Result<(), KalkError>{
+    fn test_trace() -> Result<(), KalkError> {
         fn to_matrix(rows: Vec<Vec<i32>>) -> KalkValue {
             let mut new_rows = Vec::new();
             for row in rows {
@@ -1353,12 +1623,23 @@ mod tests {
         ));
 
         assert!(cmp(
-            trace(to_matrix(vec![vec![1, 2, 3, 7], vec![4, 5, 6, 12], vec![7, 8, 9, 0], vec![11, 2, 0, 0]]))?.to_f64(),
+            trace(to_matrix(vec![
+                vec![1, 2, 3, 7],
+                vec![4, 5, 6, 12],
+                vec![7, 8, 9, 0],
+                vec![11, 2, 0, 0]
+            ]))?
+            .to_f64(),
             15f64
         ));
 
         assert!(cmp(
-            trace(to_matrix(vec![vec![7, 7, -9], vec![9, -3, -4], vec![-4, 2, 5]]))?.to_f64(),
+            trace(to_matrix(vec![
+                vec![7, 7, -9],
+                vec![9, -3, -4],
+                vec![-4, 2, 5]
+            ]))?
+            .to_f64(),
             9f64
         ));
 
@@ -1380,19 +1661,35 @@ mod tests {
 
             KalkValue::Matrix(new_rows)
         }
-        
+
         assert!(cmp(
-            determinant(to_matrix(vec![vec![9, 10, -4], vec![-6, -2, 1], vec![-2, -2, 1]]))?.to_f64(),
+            determinant(to_matrix(vec![
+                vec![9, 10, -4],
+                vec![-6, -2, 1],
+                vec![-2, -2, 1]
+            ]))?
+            .to_f64(),
             8f64
         ));
 
         assert!(cmp(
-            determinant(to_matrix(vec![vec![3, 1, -4], vec![2, 5, 6], vec![1, 4, 8]]))?.to_f64(),
+            determinant(to_matrix(vec![
+                vec![3, 1, -4],
+                vec![2, 5, 6],
+                vec![1, 4, 8]
+            ]))?
+            .to_f64(),
             26f64
         ));
 
         assert!(cmp(
-            determinant(to_matrix(vec![vec![-10, -9, -2, 1], vec![-8, 0, -9, 4], vec![-9, -7, -10, 9], vec![-7, -1, 7, -3]]))?.to_f64(),
+            determinant(to_matrix(vec![
+                vec![-10, -9, -2, 1],
+                vec![-8, 0, -9, 4],
+                vec![-9, -7, -10, 9],
+                vec![-7, -1, 7, -3]
+            ]))?
+            .to_f64(),
             4506f64
         ));
 

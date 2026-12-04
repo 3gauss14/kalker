@@ -1,0 +1,44 @@
+import assert from "node:assert/strict";
+import { readFile, readdir } from "node:fs/promises";
+import { createContext, runInContext } from "node:vm";
+
+// Run the emitted worker using worker-like globals, with no window. The
+// WebAssembly bytes must come from the production asset, not a mock engine.
+const build = new URL("../public/build/", import.meta.url);
+const artifacts = await readdir(build);
+const worker = artifacts.find(name => /^\d+\.[\da-f]+\.js$/.test(name));
+assert.ok(worker, "production build must include the calculator worker");
+let receive;
+const realm = createContext({
+    location: new URL(worker, "https://example.invalid/build/"),
+    importScripts() {},
+    URL, TextEncoder, TextDecoder, Response, WebAssembly,
+    async fetch(url) {
+        const path = new URL(url).pathname.split("/").pop();
+        assert.ok(artifacts.includes(path) && /\.wasm$/.test(path), `unexpected worker request: ${url}`);
+        return new Response(await readFile(new URL(path, build)), {
+            headers: { "Content-Type": "application/wasm" },
+        });
+    },
+    postMessage(data) { receive(data); },
+});
+realm.self = realm;
+
+const next = () => new Promise(resolve => { receive = resolve; });
+const ready = next();
+runInContext(await readFile(new URL(worker, build), "utf-8"), realm);
+assert.equal((await ready).type, "ready");
+
+async function calc(input, base = 10) {
+    const result = next();
+    realm.onmessage({ data: { input, base } });
+    return result;
+}
+
+assert.equal((await calc("pi_hex(1)")).value, "= 2");
+assert.equal((await calc("det([1, 2\n3, 5])")).value, "= -1");
+assert.equal((await calc("v = 11")).error, undefined);
+assert.ok((await calc("2+")).error);
+assert.equal((await calc("v+1")).value, "= 12");
+assert.match((await calc("20", 16)).value, /14₁₆/);
+console.log("Production worker evaluated fork functions, multiline input, and retained variables.");

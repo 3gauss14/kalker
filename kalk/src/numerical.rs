@@ -1,65 +1,230 @@
-use std::ops::Add;
-
-use crate::ast;
-use crate::ast::Expr;
-use crate::ast::Identifier;
-use crate::ast::Stmt;
+use crate::ast::{Expr, Identifier, Stmt};
 use crate::errors::KalkError;
-use crate::float;
 use crate::interpreter;
-use crate::kalk_value::KalkValue;
+use crate::kalk_value::{KalkFloat, KalkValue};
 use crate::lexer::TokenKind;
-use crate::prelude::abs;
-use crate::prelude::exp;
-use crate::test_helpers::f64_to_float_literal;
+
+fn scale(value: KalkValue, factor: f64) -> Result<KalkValue, KalkError> {
+    // Scale each component without introducing cross terms or reducing the
+    // precision of the abscissa in a Rug build.
+    match value {
+        KalkValue::Number(re, im, unit) => Ok(KalkValue::Number(re * factor, im * factor, unit)),
+        KalkValue::Matrix(rows) => rows
+            .into_iter()
+            .map(|row| row.into_iter().map(|value| scale(value, factor)).collect())
+            .collect::<Result<_, _>>()
+            .map(KalkValue::Matrix),
+        KalkValue::Vector(values) => values
+            .into_iter()
+            .map(|value| scale(value, factor))
+            .collect::<Result<_, _>>()
+            .map(KalkValue::Vector),
+        _ => Err(KalkError::EvaluationError("Expected numeric data".into())),
+    }
+}
+
+fn max(a: KalkFloat, b: KalkFloat) -> KalkFloat {
+    if a >= b {
+        a
+    } else {
+        b
+    }
+}
+
+fn norm(value: &KalkValue) -> KalkFloat {
+    let zero = || KalkValue::from(0).to_float();
+    match value {
+        KalkValue::Matrix(rows) => rows.iter().flatten().map(norm).fold(zero(), max),
+        KalkValue::Vector(values) => values.iter().map(norm).fold(zero(), max),
+        _ => max(value.to_float().abs(), value.imaginary_to_float().abs()),
+    }
+}
+
+fn finite_sample(value: &KalkValue) -> bool {
+    match value {
+        KalkValue::Matrix(rows) => rows.iter().flatten().all(finite_sample),
+        KalkValue::Vector(values) => values.iter().all(finite_sample),
+        _ => value.is_finite(),
+    }
+}
+
+fn same_point(a: &KalkValue, b: &KalkValue) -> bool {
+    a.to_float() == b.to_float() && a.imaginary_to_float() == b.imaginary_to_float()
+}
+
+fn bind(context: &mut interpreter::Context, name: &str, value: KalkValue) {
+    context.symbol_table.set(Stmt::VarDecl(
+        Identifier::from_full_name(name),
+        Box::new(Expr::Preevaluated(value)),
+    ));
+}
+
+fn scoped<T>(
+    context: &mut interpreter::Context,
+    names: &[&str],
+    action: impl FnOnce(&mut interpreter::Context) -> Result<T, KalkError>,
+) -> Result<T, KalkError> {
+    let saved: Vec<_> = names
+        .iter()
+        .map(|name| context.symbol_table.get_var(name).cloned())
+        .collect();
+    let result = action(context);
+    for (name, previous) in names.iter().zip(saved) {
+        context.symbol_table.get_and_remove_var(name);
+        if let Some(previous) = previous {
+            context.symbol_table.set(previous);
+        }
+    }
+    result
+}
 
 pub fn derive_func(
     context: &mut interpreter::Context,
     name: &Identifier,
     argument: KalkValue,
 ) -> Result<KalkValue, KalkError> {
-    let h = KalkValue::from(1e-6);
-
-    let n: i64 = name.clone().prime_count as i64;
     let unit = argument.get_unit().cloned();
-    let new_identifier = Identifier::from_name_and_primes(&name.pure_name, 0);
+    let name_without_primes = Identifier::from_name_and_primes(&name.pure_name, 0);
+    let at = |ctx: &mut interpreter::Context, x: KalkValue| {
+        interpreter::eval_fn_call_expr(
+            ctx,
+            &name_without_primes,
+            &[Expr::Preevaluated(x)],
+            unit.as_ref(),
+        )
+    };
 
-    // https://en.wikipedia.org/wiki/Numerical_differentiation
-    // Higher derivatives
-    let mut top = KalkValue::from(0);
-    for k in 0..=n {
-        let sign = KalkValue::from(-1).pow(context, KalkValue::from(k.add(n)))?;
-
-        let coefficient = if k != 0 {
-            let mut first_num = 1;
-            let mut last_num = 1;
-            (1..=k).for_each(|f| first_num *= f);
-            (n - k + 1..=n).for_each(|f| last_num *= f);
-
-            KalkValue::from(last_num / first_num)
-        } else {
-            KalkValue::from(1)
-        };
-
-        let factor = ast::build_literal_ast(
-            &argument
-                .clone()
-                .add_without_unit(&h.clone().mul(context, KalkValue::from(k))?)?,
-        );
-
-        let f_x_kh =
-            interpreter::eval_fn_call_expr(context, &new_identifier, &[factor], unit.as_ref())?;
-
-        let to_add = sign
-            .clone()
-            .mul(context, coefficient.clone())?
-            .mul(context, f_x_kh.clone())?;
-        top = top.add(context, to_add)?;
+    let order = name.prime_count;
+    if order == 0 {
+        return at(context, argument);
+    }
+    let failure = || {
+        KalkError::EvaluationError(
+            "Could not resolve a finite derivative; the derivative may not exist at this point"
+                .into(),
+        )
+    };
+    if !argument.is_finite() || order > 8 {
+        return Err(failure());
     }
 
-    Ok(top
-        .div_without_unit(&h.clone().pow(context, KalkValue::from(n))?)?
-        .round_if_needed())
+    // Central differences with Richardson extrapolation. For first
+    // derivatives, extrapolate the left/right estimates independently as
+    // well, so averaging over a cusp cannot give a false derivative.
+    let center = at(context, argument.clone())?;
+    if !finite_sample(&center) {
+        return Err(failure());
+    }
+    let mut h = norm(&argument) * if order > 1 { 0.02 } else { 0.001 };
+    if h < 0.001 {
+        h = center_step(&argument, if order > 1 { 0.02 } else { 0.001 });
+    }
+    let mut last_raw: Option<(KalkValue, KalkValue)> = None;
+    let mut last_extrapolated: Option<KalkValue> = None;
+    let mut last_pair: Option<(KalkValue, KalkValue)> = None;
+    let mut best: Option<(KalkFloat, KalkValue)> = None;
+
+    for _ in 0..28 {
+        let delta = KalkValue::Number(h.clone(), h.clone() * 0.0, None);
+        let plus = argument.clone().add_without_unit(&delta)?;
+        let minus = argument.clone().sub_without_unit(&delta)?;
+        if same_point(&plus, &argument) || same_point(&minus, &argument) {
+            break;
+        }
+        let raw = if order == 1 {
+            let fp = at(context, plus.clone())?;
+            let fm = at(context, minus.clone())?;
+            if !finite_sample(&fp) || !finite_sample(&fm) {
+                h *= 0.5;
+                last_raw = None;
+                continue;
+            }
+            (
+                fp.sub_without_unit(&center)?
+                    .div_without_unit(&plus.sub_without_unit(&argument)?)?,
+                center
+                    .clone()
+                    .sub_without_unit(&fm)?
+                    .div_without_unit(&argument.clone().sub_without_unit(&minus)?)?,
+            )
+        } else {
+            let mut coefficient = 1u32;
+            let mut numerator = KalkValue::from(0);
+            for k in 0..=order {
+                let weight = if (order - k) % 2 == 0 {
+                    coefficient as f64
+                } else {
+                    -(coefficient as f64)
+                };
+                let point = argument
+                    .clone()
+                    .add_without_unit(&scale(delta.clone(), k as f64 - order as f64 / 2.0)?)?;
+                let sample = at(context, point)?;
+                if !finite_sample(&sample) {
+                    return Err(failure());
+                }
+                numerator = scale(sample, weight)?.add_without_unit(&numerator)?;
+                coefficient = coefficient * (order - k) / (k + 1);
+            }
+            let mut estimate = numerator;
+            for _ in 0..order {
+                estimate = estimate.div_without_unit(&delta)?;
+            }
+            (estimate.clone(), estimate)
+        };
+
+        if let Some((old_l, old_r)) = last_raw.replace(raw.clone()) {
+            let extrapolate = |now: KalkValue, old: &KalkValue| {
+                let factor = if order == 1 { 2.0 } else { 4.0 };
+                scale(
+                    scale(now, factor)?.sub_without_unit(old)?,
+                    1.0 / (factor - 1.0),
+                )
+            };
+            let left = extrapolate(raw.0.clone(), &old_l)?;
+            let right = extrapolate(raw.1.clone(), &old_r)?;
+            let mean = scale(left.clone().add_without_unit(&right)?, 0.5)?;
+            if let Some((old_l, old_r)) = last_pair.replace((left.clone(), right.clone())) {
+                // Both one-sided estimates individually have second-order
+                // errors after one extrapolation.
+                let refined_left = scale(scale(left, 4.0)?.sub_without_unit(&old_l)?, 1.0 / 3.0)?;
+                let refined_right = scale(scale(right, 4.0)?.sub_without_unit(&old_r)?, 1.0 / 3.0)?;
+                let refined_mean =
+                    scale(refined_left.clone().add_without_unit(&refined_right)?, 0.5)?;
+                let disagreement = norm(&refined_left.sub_without_unit(&refined_right)?);
+                if let Some(previous) = last_extrapolated.replace(refined_mean.clone()) {
+                    let change = norm(&refined_mean.clone().sub_without_unit(&previous)?);
+                    let error = max(change, disagreement);
+                    let size = norm(&refined_mean);
+                    let scale = max(size, max(norm(&raw.0), norm(&raw.1)));
+                    if error <= scale.clone() * (if order == 1 { 1e-10 } else { 1e-5 }) {
+                        return Ok(refined_mean);
+                    }
+                    if best.as_ref().map_or(true, |(minimum, _)| &error < minimum)
+                        && error <= scale * (if order == 1 { 1e-6 } else { 1e-3 })
+                    {
+                        best = Some((error, refined_mean));
+                    }
+                }
+            } else if order > 1 {
+                last_extrapolated = Some(mean);
+            }
+        }
+        h *= 0.5;
+    }
+    best.map(|(_, answer)| answer).ok_or_else(failure)
+}
+
+fn center_step(value: &KalkValue, step: f64) -> KalkFloat {
+    #[cfg(feature = "rug")]
+    {
+        rug::Float::with_val(value.to_float().prec(), step)
+    }
+    #[cfg(not(feature = "rug"))]
+    {
+        let _ = value;
+        step
+    }
 }
 
 pub fn integrate_with_unknown_variable(
@@ -68,29 +233,20 @@ pub fn integrate_with_unknown_variable(
     b: &Expr,
     expr: &Expr,
 ) -> Result<KalkValue, KalkError> {
-    let mut integration_variable: Option<&str> = None;
-
-    // integral(a, b, expr dx)
-    if let Expr::Binary(_, TokenKind::Star, right) = expr {
-        if let Expr::Var(right_name) = &**right {
-            if right_name.full_name.starts_with('d') {
-                // Take the value, but remove the d, so that only eg. x is left from dx
-                integration_variable = Some(&right_name.full_name[1..]);
+    // In the three-argument syntax, multiplication by the differential is
+    // syntactic, not an actual global variable assignment.
+    if let Expr::Binary(integrand, TokenKind::Star, differential) = expr {
+        if let Expr::Var(identifier) = &**differential {
+            if let Some(variable) = identifier
+                .full_name
+                .strip_prefix('d')
+                .filter(|s| !s.is_empty())
+            {
+                return integrate(context, a, b, integrand, variable);
             }
         }
     }
-
-    if integration_variable.is_none() {
-        return Err(KalkError::ExpectedDx);
-    }
-
-    // "dx" is still in the expression. Set dx = 1, so that it doesn't affect the expression value.
-    context.symbol_table.set(Stmt::VarDecl(
-        Identifier::from_full_name(&format!("d{}", integration_variable.unwrap())),
-        f64_to_float_literal(1f64),
-    ));
-
-    Ok(integrate(context, a, b, expr, integration_variable.unwrap())?.round_if_needed())
+    Err(KalkError::ExpectedDx)
 }
 
 pub fn integrate(
@@ -98,177 +254,318 @@ pub fn integrate(
     a: &Expr,
     b: &Expr,
     expr: &Expr,
-    integration_variable: &str,
+    variable: &str,
 ) -> Result<KalkValue, KalkError> {
-    //let result = boole_rule(context, a, b, expr, integration_variable)?;
-    // TODO: check whether use qthsh or not.
-    //if result.is_nan() {
-    let qthsh_result = qthsh(context, a, b, expr, integration_variable)?.round_if_needed();
-    Ok(qthsh_result)
-    //} else {
-    //    Ok(result)
-    //}
+    let a = interpreter::eval_expr(context, a, None)?;
+    let b = interpreter::eval_expr(context, b, None)?;
+    if !a.is_finite() || !b.is_finite() || a.get_unit().is_some() || b.get_unit().is_some() {
+        return Err(KalkError::EvaluationError(
+            "Integration requires finite, unitless scalar endpoints".into(),
+        ));
+    }
+    if same_point(&a, &b) {
+        return Ok(KalkValue::from(0));
+    }
+    // A complex interval means the straight segment from a to b (the
+    // convention already supported by the calculator). The signed or
+    // complex width multiplies the quadrature over its parameter.
+    let width = b.clone().sub_without_unit(&a)?;
+    let failure = || {
+        KalkError::EvaluationError(
+            "Integral did not converge; it may be divergent or too difficult to resolve".into(),
+        )
+    };
+    if !width.is_finite() {
+        return Err(failure());
+    }
+    scoped(context, &[variable], |ctx| {
+        let mut sample = |point: KalkValue| {
+            bind(ctx, variable, point);
+            interpreter::eval_expr(ctx, expr, None)
+        };
+        let mut sum = None;
+        let mut budget = 100_000;
+        // Independent panels help resolve narrow interior features and
+        // prevent convergence due merely to opposite endpoint signs.
+        const PANELS: u32 = 8;
+        let mut endpoints = vec![a.clone()];
+        for j in 1..PANELS {
+            let point = a
+                .clone()
+                .add_without_unit(&scale(width.clone(), j as f64 / PANELS as f64)?)?;
+            if !same_point(&point, endpoints.last().unwrap()) && !same_point(&point, &b) {
+                endpoints.push(point);
+            }
+        }
+        endpoints.push(b.clone());
+        // A negligible panel's local relative error should not force
+        // subdivision of the entire integral (e.g. tiny smooth tails).
+        let mut reference = center_step(&a, 0.0);
+        for pair in endpoints.windows(2) {
+            let midpoint = pair[0]
+                .clone()
+                .add_without_unit(&scale(pair[1].clone().sub_without_unit(&pair[0])?, 0.5)?)?;
+            let value = sample(midpoint)?;
+            if value.is_finite() {
+                reference = max(reference, norm(&value));
+            }
+        }
+        reference *= 1e-4;
+        for pair in endpoints.windows(2) {
+            let answer = integrate_panel(
+                &mut sample,
+                &pair[0],
+                &pair[1],
+                Some(reference.clone()),
+                0,
+                &mut budget,
+            )?
+            .ok_or_else(failure)?;
+            sum = Some(if let Some(prev) = sum {
+                answer.add_without_unit(&prev)?
+            } else {
+                answer
+            });
+        }
+        sum.filter(KalkValue::is_finite).ok_or_else(failure)
+    })
 }
 
-// Ref. https://github.com/Robert-van-Engelen/Tanh-Sinh/blob/main/qthsh.c
-// No infinate on a_expr and b_expr, I believe kalker is not support it for the moment...
-fn qthsh(
-    context: &mut interpreter::Context,
-    a_expr: &Expr,
-    b_expr: &Expr,
-    expr: &Expr,
-    integration_variable: &str,
-) -> Result<KalkValue, KalkError> {
-    const FUDGE1: i32 = 10;
-    let eps = KalkValue::from(1e-9);
-    let a = interpreter::eval_expr(context, a_expr, None)?;
-    let b = interpreter::eval_expr(context, b_expr, None)?;
-
-    // const double tol = FUDGE1*eps;
-    let tol = KalkValue::from(FUDGE1).mul(context, eps.clone())?;
-
-    // double c = (a+b)/2;
-    let c = a
-        .clone()
-        .add(context, b.clone())?
-        .div(context, KalkValue::from(2))?;
-
-    // double d = (b-a)/2;
-    let d = b
-        .clone()
-        .sub(context, a.clone())?
-        .div(context, KalkValue::from(2))?;
-
-    // double s = f(c);
-    context.symbol_table.set(Stmt::VarDecl(
-        Identifier::from_full_name(integration_variable),
-        Box::new(crate::ast::build_literal_ast(&c)),
-    ));
-    let mut s = interpreter::eval_expr(context, expr, None)?;
-
-    let mut v: KalkValue;
-    let mut h = KalkValue::from(2);
-    let mut k = 0;
-
-    loop {
-        // double p = 0, q, fp = 0, fm = 0, t, eh;
-        let mut p: KalkValue = KalkValue::from(0);
-        let mut q: KalkValue;
-        let mut fp: KalkValue = KalkValue::from(0);
-        let mut fm: KalkValue = KalkValue::from(0);
-        let mut t: KalkValue;
-        let mut eh: KalkValue;
-
-        // h /= 2;
-        // eh = exp(h);
-        // t = eh;
-        h = h.clone().div(context, KalkValue::from(2))?;
-        eh = exp(h.clone())?;
-        t = eh.clone();
-
-        // if (k > 0)
-        //  eh *= eh;
-        if k > 0 {
-            eh = eh.clone().mul(context, eh.clone())?;
+fn integrate_panel(
+    sample: &mut impl FnMut(KalkValue) -> Result<KalkValue, KalkError>,
+    a: &KalkValue,
+    b: &KalkValue,
+    scale_hint: Option<KalkFloat>,
+    depth: u8,
+    budget: &mut usize,
+) -> Result<Option<KalkValue>, KalkError> {
+    let width = b.clone().sub_without_unit(a)?;
+    let middle = a.clone().add_without_unit(&scale(width.clone(), 0.5)?)?;
+    if same_point(&middle, a) || same_point(&middle, b) || *budget < 16 {
+        return Ok(None);
+    }
+    let center = sample(middle.clone())?;
+    *budget -= 1;
+    let scale_hint = if center.is_finite() {
+        max(
+            norm(&center),
+            scale_hint.unwrap_or_else(|| center_step(&center, 0.0)),
+        )
+    } else {
+        scale_hint.unwrap_or_else(|| center_step(&width, 0.0))
+    };
+    if center.is_finite() {
+        if let Some(estimate) = tanh_sinh_panel(sample, a, b, &width, &center, &scale_hint, budget)?
+        {
+            return Ok(Some(estimate));
         }
-        loop {
-            // double u = exp(1/t-t);      // = exp(-2*sinh(j*h)) = 1/exp(sinh(j*h))^2
-            let param_u = KalkValue::from(1)
-                .div(context, t.clone())?
-                .sub(context, t.clone())?;
-            let u = exp(param_u)?;
+    }
+    if depth >= 12 {
+        return Ok(None);
+    }
+    // A subinterval that contains a cusp or a discontinuity can make a
+    // negligible absolute contribution even if its relative error is high.
+    let inherited = scale_hint * 1.4142135623730951_f64;
+    let left = integrate_panel(
+        sample,
+        a,
+        &middle,
+        Some(inherited.clone()),
+        depth + 1,
+        budget,
+    )?;
+    if let Some(left) = left {
+        if let Some(right) =
+            integrate_panel(sample, &middle, b, Some(inherited), depth + 1, budget)?
+        {
+            return Ok(Some(left.add_without_unit(&right)?));
+        }
+    }
+    Ok(None)
+}
 
-            // double r = 2*u/(1+u);       // = 1 - tanh(sinh(j*h))
-            let param_r = u.clone().add(context, KalkValue::from(1))?;
-            let r = u
-                .clone()
-                .mul(context, KalkValue::from(2))?
-                .div(context, param_r.clone())?;
+// For log-slow endpoint singularities the transformed tail can be
+// approximately exponential instead of double-exponential. Estimate the
+// omitted tail only when its rate and complex direction are stable across
+// multiple separated probes. A growing or flat tail (such as 1/x) fails
+// this test and must go through the ordinary convergence checks.
+fn trailing_correction(
+    samples: &[Option<(f64, KalkValue)>; 3],
+    h: f64,
+) -> Result<Option<(KalkValue, KalkFloat)>, KalkError> {
+    let [Some((ta, a)), Some((tb, b)), Some((tc, c))] = samples else {
+        return Ok(None);
+    };
+    if *tc < 5.7 {
+        return Ok(None);
+    }
+    let magnitude = |x: &KalkValue| x.to_f64().abs().max(x.imaginary_to_f64().abs());
+    let (a_size, b_size, c_size) = (magnitude(a), magnitude(b), magnitude(c));
+    if !(a_size > b_size && b_size > c_size && c_size > 0.0) {
+        return Ok(None);
+    }
+    let recent_rate = -(c_size / b_size).ln() / (tc - tb);
+    let earlier_rate = -(b_size / a_size).ln() / (tb - ta);
+    if !recent_rate.is_finite()
+        || recent_rate < 0.8
+        || (earlier_rate - recent_rate).abs() > 0.02 * recent_rate
+        || norm(&scale(b.clone(), c_size / b_size)?.sub_without_unit(c)?) > norm(c) * 0.01
+    {
+        return Ok(None);
+    }
+    // The t=6 lattice point occurs in every refinement and already has
+    // full weight, so subtract half of that sample's trapezoid weight.
+    let factor = (-recent_rate * (6.0 - tc)).exp() * (1.0 / recent_rate - h / 2.0);
+    let correction = scale(c.clone(), factor)?;
+    let uncertainty = norm(&correction) * (earlier_rate - recent_rate).abs() / recent_rate;
+    Ok(Some((correction, uncertainty)))
+}
 
-            // double w = (t+1/t)*r/(1+u); // = cosh(j*h)/cosh(sinh(j*h))^2
-            // 1+u is the same as param_r
-            let param_w = KalkValue::from(1)
-                .div(context, t.clone())?
-                .add(context, t.clone())?
-                .mul(context, r.clone())?;
-            let w = param_w.div(context, param_r.clone())?;
-
-            // double x = d*r;
-            let x = d.clone().mul(context, r.clone())?;
-
-            // if too close to a then reuse previous fp
-            let mut param_eval = a.clone().add(context, x.clone())?;
-            if param_eval.to_f64() > a.to_f64() {
-                // double y = f(a+x);
-                context.symbol_table.set(Stmt::VarDecl(
-                    Identifier::from_full_name(integration_variable),
-                    Box::new(crate::ast::build_literal_ast(&param_eval)),
-                ));
-                let y = interpreter::eval_expr(context, expr, None)?;
-
-                // if f(x) is finite, add to local sum
-                if y.is_finite() {
-                    fp = y;
+fn tanh_sinh_panel(
+    sample: &mut impl FnMut(KalkValue) -> Result<KalkValue, KalkError>,
+    a: &KalkValue,
+    b: &KalkValue,
+    width: &KalkValue,
+    center: &KalkValue,
+    scale_hint: &KalkFloat,
+    budget: &mut usize,
+) -> Result<Option<KalkValue>, KalkError> {
+    let mut previous: Option<(KalkValue, KalkValue)> = None;
+    let mut previous_extrapolated: Option<(KalkValue, KalkValue)> = None;
+    let center_weight = std::f64::consts::FRAC_PI_4 * 0.5;
+    let mut left = scale(center.clone(), center_weight)?;
+    let mut right = left.clone();
+    for level in 0..=9 {
+        let h = 2.0f64.powi(-level);
+        let stride = if level == 0 { 1 } else { 2 };
+        let mut left_tail = norm(&left);
+        let mut right_tail = norm(&right);
+        let mut left_closed = false;
+        let mut right_closed = false;
+        let mut left_edge: [Option<(f64, KalkValue)>; 3] = [None, None, None];
+        let mut right_edge: [Option<(f64, KalkValue)>; 3] = [None, None, None];
+        for i in (1..=(6.0 / h) as usize).step_by(stride) {
+            let t = i as f64 * h;
+            let u = (-std::f64::consts::PI * t.sinh()).exp();
+            if u == 0.0 {
+                break;
+            }
+            let offset = scale(width.clone(), u / (1.0 + u))?;
+            let weight = std::f64::consts::PI * t.cosh() * u / (1.0 + u).powi(2);
+            for (endpoint, point, sum, tail, closed, edge) in [
+                (
+                    a,
+                    a.clone().add_without_unit(&offset)?,
+                    &mut left,
+                    &mut left_tail,
+                    &mut left_closed,
+                    &mut left_edge,
+                ),
+                (
+                    b,
+                    b.clone().sub_without_unit(&offset)?,
+                    &mut right,
+                    &mut right_tail,
+                    &mut right_closed,
+                    &mut right_edge,
+                ),
+            ] {
+                if *closed {
+                    continue;
+                }
+                if *budget == 0 {
+                    return Ok(None);
+                }
+                if same_point(&point, endpoint) {
+                    *closed = true;
+                    continue;
+                }
+                *budget -= 1;
+                let val = sample(point)?;
+                if !val.is_finite() {
+                    // Removable endpoint blow-up can become a non-finite
+                    // sample because of binary cancellation (e.g.
+                    // x/(exp(x)-1)). Omit only the extreme endpoint tail;
+                    // still require that preceding weighted samples and
+                    // the refinements agree before declaring convergence.
+                    if u < 1e-7 {
+                        *closed = true;
+                        continue;
+                    }
+                    return Ok(None);
+                }
+                let term = scale(val, weight)?;
+                *tail = norm(&term);
+                *sum = sum.clone().add_without_unit(&term)?;
+                if t >= 4.5 {
+                    let slot = if t < 5.1 {
+                        0
+                    } else if t < 5.55 {
+                        1
+                    } else {
+                        2
+                    };
+                    edge[slot] = Some((t, term));
+                }
+                // Avoid evaluating irrelevant near-endpoint nodes once the
+                // transformed tail is numerically negligible. Doing so can
+                // underflow intermediate values even for integrable log(x²).
+                if t >= 2.8 && *tail <= norm(sum) * 1e-12 {
+                    *closed = true;
                 }
             }
-
-            // if too close to b then reuse previous fm
-            param_eval = b.clone().sub(context, x.clone())?;
-            if param_eval.to_f64() < b.to_f64() {
-                // double y = f(b-x);
-                context.symbol_table.set(Stmt::VarDecl(
-                    Identifier::from_full_name(integration_variable),
-                    Box::new(crate::ast::build_literal_ast(&param_eval)),
-                ));
-                let y = interpreter::eval_expr(context, expr, None)?;
-
-                // if f(x) is finite, add to local sum
-                if y.is_finite() {
-                    fm = y;
-                }
-            }
-
-            //q = w * (fp + fm);
-            let param_q = fp.clone().add(context, fm.clone())?;
-            q = w.clone().mul(context, param_q.clone())?;
-
-            //p += q;
-            //t *= eh;
-            p = p.clone().add(context, q.clone())?;
-            t = t.clone().mul(context, eh.clone())?;
-
-            // while (fabs(q) > eps*fabs(p))
-            if abs(q)?.to_float() <= abs(p.clone())?.mul(context, eps.clone())?.to_float() {
+            if left_closed && right_closed {
                 break;
             }
         }
 
-        // v = s-p;
-        // s += p;
-        // ++k;
-        v = s.clone().sub(context, p.clone())?;
-        s = s.clone().add(context, p.clone())?;
-        k += 1;
-
-        // while (fabs(v) > tol*fabs(s) && k <= n); n = 7;
-        if abs(v.clone())?.to_float() <= abs(s.clone())?.mul(context, tol.clone())?.to_float()
-            || k > 7
-        {
-            break;
+        let mut current = (scale(left.clone(), h)?, scale(right.clone(), h)?);
+        let mut left_error = left_tail * h;
+        let mut right_error = right_tail * h;
+        if !left_closed {
+            if let Some((extra, uncertainty)) = trailing_correction(&left_edge, h)? {
+                current.0 = current.0.add_without_unit(&extra)?;
+                left_error = uncertainty;
+            }
+        }
+        if !right_closed {
+            if let Some((extra, uncertainty)) = trailing_correction(&right_edge, h)? {
+                current.1 = current.1.add_without_unit(&extra)?;
+                right_error = uncertainty;
+            }
+        }
+        if let Some((prev_left, prev_right)) = previous.replace(current.clone()) {
+            // On each half-interval, the half-weight midpoint introduces
+            // an O(h²) trapezoid error; it cancels in the combined estimate
+            // but not in independent comparisons. Extrapolate each half.
+            let refined_left = scale(scale(current.0, 4.)?.sub_without_unit(&prev_left)?, 1. / 3.)?;
+            let refined_right = scale(
+                scale(current.1, 4.)?.sub_without_unit(&prev_right)?,
+                1. / 3.,
+            )?;
+            if let Some((old_left, old_right)) =
+                previous_extrapolated.replace((refined_left.clone(), refined_right.clone()))
+            {
+                let tolerance = max(
+                    max(norm(&refined_left), norm(&refined_right)),
+                    scale_hint.clone(),
+                ) * 1.25e-7;
+                if level >= 3
+                    && norm(&refined_left.clone().sub_without_unit(&old_left)?) <= tolerance
+                    && norm(&refined_right.clone().sub_without_unit(&old_right)?) <= tolerance
+                    && left_error <= tolerance
+                    && right_error <= tolerance
+                {
+                    return Ok(Some(
+                        refined_left
+                            .add_without_unit(&refined_right)?
+                            .mul_without_unit(width)?,
+                    ));
+                }
+            }
         }
     }
-
-    // result with estimated relative error err
-    // if (err != NULL) err = fabs(v)/(FUDGE2*fabs(s)+eps);
-    // const FUDGE2: i32 = 1;
-    // let param_err = abs(s.clone())?
-    //    .mul(context, KalkValue::from(FUDGE2))?
-    //    .add(context, eps)?;
-    // let err = abs(v)?.div(context, param_err)?;
-
-    // return d*s*h;
-    let result = d.clone().mul(context, s.clone())?.mul(context, h.clone())?;
-    Ok(result)
+    Ok(None)
 }
 
 pub fn find_root(
@@ -276,238 +573,187 @@ pub fn find_root(
     expr: &Expr,
     var_name: &str,
 ) -> Result<KalkValue, KalkError> {
-    const FN_NAME: &str = "tmp.";
-    let f = Stmt::FnDecl(
-        Identifier::from_full_name(FN_NAME),
-        vec![var_name.into()],
-        Box::new(expr.clone()),
-    );
-    context.symbol_table.set(f);
-    let mut approx = KalkValue::from(1f64);
-    for _ in 0..100 {
-        let (new_approx, done) =
-            newton_method(context, approx, &Identifier::from_full_name(FN_NAME))?;
-        approx = new_approx;
-        if done {
-            break;
+    let failure = || {
+        KalkError::UnableToSolveEquation("No convergent root found from the initial guess".into())
+    };
+    scoped(context, &[var_name], |ctx| {
+        let mut at = |x: KalkValue| {
+            bind(ctx, var_name, x);
+            interpreter::eval_expr(ctx, expr, None)
+        };
+        let mut initial = KalkValue::from(1.0);
+        let mut last_step: Option<KalkFloat> = None;
+        let mut baseline: Option<KalkFloat> = None;
+        for _ in 0..100 {
+            let f = at(initial.clone())?;
+            if !f.is_finite() {
+                return Err(failure());
+            }
+            let residual = norm(&f);
+            if residual == 0.0 {
+                return Ok(initial);
+            }
+            let initial_residual = baseline.get_or_insert(residual.clone());
+            let h: KalkFloat = max(norm(&initial), center_step(&initial, 1.0)) * 1e-5;
+            let delta = KalkValue::Number(h.clone(), h * 0.0, None);
+            let plus = initial.clone().add_without_unit(&delta)?;
+            let minus = initial.clone().sub_without_unit(&delta)?;
+            let fp = at(plus.clone())?;
+            let fm = at(minus.clone())?;
+            if !fp.is_finite() || !fm.is_finite() {
+                return Err(failure());
+            }
+            let slope = fp
+                .sub_without_unit(&fm)?
+                .div_without_unit(&plus.sub_without_unit(&minus)?)?;
+            if !slope.is_finite() || norm(&slope) == 0.0 {
+                return Err(failure());
+            }
+            let step = f.div_without_unit(&slope)?;
+            if !step.is_finite() {
+                return Err(failure());
+            }
+            let next = initial.clone().sub_without_unit(&step)?;
+            let step_size = norm(&step);
+            let threshold: KalkFloat = max(norm(&initial), center_step(&initial, 1.0)) * 1e-10;
+            // Small residual alone isn't evidence of a root: e.g. exp(x)
+            // tends to zero without ever having one.
+            if step_size <= threshold
+                && last_step.as_ref().is_some_and(|last| last <= &threshold)
+                && residual <= initial_residual.clone() * 1e-10
+            {
+                let confirmed = at(next.clone())?;
+                if confirmed.is_finite() && norm(&confirmed) <= initial_residual.clone() * 1e-10 {
+                    return Ok(next);
+                }
+            }
+            last_step = Some(step_size);
+            initial = next;
         }
-    }
-
-    // Confirm that the approximation is correct
-    let (test_real, test_imaginary) = interpreter::eval_fn_call_expr(
-        context,
-        &Identifier::from_full_name(FN_NAME),
-        &[crate::ast::build_literal_ast(&approx)],
-        None,
-    )?
-    .values();
-
-    context.symbol_table.get_and_remove_var(var_name);
-
-    if test_real.is_nan() || test_real.abs() > 0.0001f64 || test_imaginary.abs() > 0.0001f64 {
-        return Err(KalkError::UnableToSolveEquation(String::from("Root not found")));
-    }
-
-    Ok(approx)
+        Err(failure())
+    })
 }
 
-fn newton_method(
-    context: &mut interpreter::Context,
-    initial: KalkValue,
-    fn_name: &Identifier,
-) -> Result<(KalkValue, bool), KalkError> {
-    let f = interpreter::eval_fn_call_expr(
-        context,
-        fn_name,
-        &[crate::ast::build_literal_ast(&initial)],
-        None,
-    )?;
-
-    // If it ends up solving the equation early, abort
-    const PRECISION: f64 = 0.0000001f64;
-    match f {
-        KalkValue::Number(x, y, _)
-            if x < PRECISION && x > -PRECISION && y < PRECISION && y > -PRECISION =>
-        {
-            return Ok((initial, true));
-        }
-        _ => (),
-    }
-
-    let f_prime_name = Identifier::from_name_and_primes(&fn_name.pure_name, 1);
-    let f_prime = derive_func(context, &f_prime_name, initial.clone())?;
-
-    Ok((
-        initial.sub_without_unit(&f.div_without_unit(&f_prime)?)?,
-        false,
-    ))
-}
-
-/// Solve a system of equations using the Newton-Raphson method
-/// 
-/// # Arguments
-/// * `context` - The evaluation context
-/// * `equations` - Vector of equation pairs (left side, right side)
-/// * `variables` - Vector of variables to solve for
-/// 
-/// # Returns
-/// * Ok(KalkValue::Vector) containing the solution values
-/// * Err(KalkError::UnableToSolveEquation) if solving fails
 pub fn solve_equation_system(
     context: &mut interpreter::Context,
     equations: Vec<(Box<Expr>, Box<Expr>)>,
     variables: Vec<Identifier>,
 ) -> Result<KalkValue, KalkError> {
+    let failure = |why: &str| KalkError::UnableToSolveEquation(why.into());
     let n = variables.len();
-    if n == 0 {
-        return Err(KalkError::UnableToSolveEquation(String::from("No variables found")));
+    if n == 0 || equations.len() != n {
+        return Err(failure(
+            "Expected the same nonzero number of equations and unknowns",
+        ));
     }
-    
-    // Initial guesses for all variables (start with 1.0)
-    let mut guesses: Vec<f64> = vec![1.0; n];
-    let tolerance = 1e-10;  // Convergence tolerance
-    let max_iterations = 100; // Maximum iterations to prevent infinite loops
-    
-    // Newton-Raphson iteration
-    for iteration in 0..max_iterations {
-        let mut f_values: Vec<f64> = Vec::new();
-        
-        // Set variable values in symbol table for evaluation
-        for (i, var) in variables.iter().enumerate() {
-            context.symbol_table.set(Stmt::VarDecl(
-                var.clone(),
-                Box::new(Expr::Literal(float!(guesses[i])))
-            ));
-        }
-        
-        // Evaluate all equations: f(x) = left - right
-        for (left, right) in &equations {
-            if let (Ok(lv), Ok(rv)) = (interpreter::eval_expr(context, left, None), interpreter::eval_expr(context, right, None)) {
-                if let Ok(d) = lv.sub(context, rv) {
-                    f_values.push(d.to_f64());
+    let names: Vec<_> = variables.iter().map(|id| id.full_name.as_str()).collect();
+    scoped(context, &names, |ctx| {
+        let mut at = |point: &[f64]| -> Result<Vec<f64>, KalkError> {
+            for (&name, x) in names.iter().zip(point) {
+                if !x.is_finite() {
+                    return Err(failure("Iteration did not produce finite unknowns"));
                 }
+                bind(ctx, name, KalkValue::from(*x));
             }
-        }
-        
-        // Clean up temporary variable bindings
-        for var in &variables {
-            context.symbol_table.get_and_remove_var(&var.full_name);
-        }
-        
-        // Check if we couldn't evaluate any equations
-        if f_values.is_empty() {
-            return Err(KalkError::UnableToSolveEquation(String::from("No equations evaluated successfully")));
-        }
-        
-        // Check for convergence: max |f(x)| < tolerance
-        let max_error = f_values.iter().map(|f| f.abs()).fold(0.0f64, |a, b| a.max(b));
-        if max_error < tolerance {
-            // Convert guesses to KalkValue vector for result
-            let mut result_values = Vec::new();
-            for guess in &guesses {
-                result_values.push(KalkValue::from(*guess));
-            }
-            return Ok(KalkValue::Vector(result_values));
-        }
-        
-        // Compute Jacobian matrix numerically using central differences
-        let mut jacobian: Vec<Vec<f64>> = vec![vec![0.0; n]; n];
-        let h = 1e-8; // Step size for numerical differentiation
-        
-        for j in 0..n {
-            // Perturb j-th variable
-            let original_guess = guesses[j];
-            guesses[j] = original_guess + h;
-            
-            // Set perturbed variable values
-            for (i, var) in variables.iter().enumerate() {
-                context.symbol_table.set(Stmt::VarDecl(
-                    var.clone(),
-                    Box::new(Expr::Literal(float!(guesses[i])))
-                ));
-            }
-            
-            // Evaluate f(x + h)
-            let mut f_plus_values: Vec<f64> = Vec::new();
-            for (left, right) in &equations {
-                if let (Ok(lv), Ok(rv)) = (interpreter::eval_expr(context, left, None), interpreter::eval_expr(context, right, None)) {
-                    if let Ok(d) = lv.sub(context, rv) {
-                        f_plus_values.push(d.to_f64());
-                        continue;
+            equations
+                .iter()
+                .map(|(left, right)| {
+                    let lv = interpreter::eval_expr(ctx, left, None)?;
+                    let rv = interpreter::eval_expr(ctx, right, None)?;
+                    let value = lv.sub(ctx, rv)?;
+                    let result = value.to_f64();
+                    if !value.is_finite() || !result.is_finite() || value.has_imaginary() {
+                        return Err(failure("The system must have real, finite residuals"));
                     }
+                    Ok(result)
+                })
+                .collect()
+        };
+
+        let mut x = vec![1.0; n];
+        let mut previous_step_small = false;
+        let mut initial_residuals = None;
+        for _ in 0..100 {
+            let residuals = at(&x)?;
+            let result = |values: Vec<f64>| {
+                KalkValue::Vector(values.into_iter().map(KalkValue::from).collect())
+            };
+            if residuals.iter().all(|&residual| residual == 0.0) {
+                return Ok(result(x));
+            }
+            let baseline = initial_residuals.get_or_insert_with(|| residuals.clone());
+            let mut jacobian = vec![vec![0.0; n]; n];
+            for j in 0..n {
+                let original = x[j];
+                let h = original.abs().max(1.0) * 1e-5;
+                let plus = original + h;
+                let minus = original - h;
+                x[j] = plus;
+                let fp = at(&x)?;
+                x[j] = minus;
+                let fm = at(&x)?;
+                x[j] = original;
+                for i in 0..n {
+                    jacobian[i][j] = (fp[i] - fm[i]) / (plus - minus);
                 }
-                f_plus_values.push(0.0);
             }
-            
-            // Perturb in negative direction
-            guesses[j] = original_guess - h;
-            
-            // Set negatively perturbed variable values
-            for (i, var) in variables.iter().enumerate() {
-                context.symbol_table.set(Stmt::VarDecl(
-                    var.clone(),
-                    Box::new(Expr::Literal(float!(guesses[i])))
-                ));
-            }
-            
-            // Evaluate f(x - h)
-            let mut f_minus_values: Vec<f64> = Vec::new();
-            for (left, right) in &equations {
-                if let (Ok(lv), Ok(rv)) = (interpreter::eval_expr(context, left, None), interpreter::eval_expr(context, right, None)) {
-                    if let Ok(d) = lv.sub(context, rv) {
-                        f_minus_values.push(d.to_f64());
-                        continue;
-                    }
+
+            // Scale each equation by its own Jacobian row before
+            // elimination; multiplying an equation by a nonzero constant
+            // should not turn its root into a different answer.
+            let mut rhs = residuals.clone();
+            for (row, value) in jacobian.iter_mut().zip(&mut rhs) {
+                let scale = row.iter().map(|a| a.abs()).fold(0.0, f64::max);
+                if !scale.is_finite() || scale == 0.0 {
+                    return Err(failure("Singular Jacobian"));
                 }
-                f_minus_values.push(0.0);
+                row.iter_mut().for_each(|entry| *entry /= scale);
+                *value /= scale;
             }
-            
-            // Compute central difference approximation of Jacobian
-            for eq_idx in 0..equations.len() {
-                jacobian[eq_idx][j] = (f_plus_values[eq_idx] - f_minus_values[eq_idx]) / (2.0 * h);
+            let step =
+                solve_linear_system(&jacobian, &rhs).ok_or_else(|| failure("Singular Jacobian"))?;
+            let small = step
+                .iter()
+                .zip(&x)
+                .all(|(delta, value)| delta.abs() <= 1e-10 * value.abs().max(1.0));
+            let small_residual = residuals.iter().zip(baseline.iter()).zip(&rhs).all(
+                |((&residual, &start), &scaled)| {
+                    residual.abs() <= start.abs() * 1e-10 || scaled.abs() <= 1e-10
+                },
+            );
+            for (value, delta) in x.iter_mut().zip(step) {
+                *value -= delta;
             }
-            
-            // Reset variable to original value
-            guesses[j] = original_guess;
-            
-            // Clean up temporary variable bindings
-            for var in &variables {
-                context.symbol_table.get_and_remove_var(&var.full_name);
+            if small && previous_step_small && small_residual {
+                let confirmed = at(&x)?;
+                if confirmed.iter().zip(baseline.iter()).zip(&residuals).all(
+                    |((&end, &start), &current)| {
+                        end.abs() <= start.abs() * 1e-10 || end.abs() <= current.abs()
+                    },
+                ) {
+                    return Ok(result(x));
+                }
             }
+            previous_step_small = small;
         }
-        
-        // Solve J * dx = -f(x) for dx, then update x = x + dx
-        if let Some(solution) = solve_linear_system(&jacobian, &f_values) {
-            for i in 0..n {
-                guesses[i] -= solution[i]; // x = x - J^(-1) * f(x)
-            }
-        } else {
-            return Err(KalkError::UnableToSolveEquation(String::from("Failed to solve linear system")));
-        }
-        
-        // Max iterations reached without convergence
-        if iteration == max_iterations - 1 {
-            return Err(KalkError::UnableToSolveEquation(String::from("Max iterations reached")));
-        }
-    }
-    
-    // Failed to converge
-    Err(KalkError::UnableToSolveEquation(String::from("Failed to converge")))
+        Err(failure("Iteration limit reached without convergence"))
+    })
 }
 
 /// Solve a linear system Ax = b using Gaussian elimination with partial pivoting
-/// 
+///
 /// # Arguments
 /// * `a` - Coefficient matrix (n x n)
 /// * `b` - Right-hand side vector (n)
-/// 
+///
 /// # Returns
 /// * Some(x) - Solution vector if the system has a unique solution
 /// * None - If the matrix is singular or nearly singular
 fn solve_linear_system(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
     let n = b.len();
     // Create augmented matrix [A|b]
-    let mut augmented: Vec<Vec<f64>> = a.iter()
+    let mut augmented: Vec<Vec<f64>> = a
+        .iter()
         .enumerate()
         .map(|(i, row)| {
             let mut new_row = row.clone();
@@ -515,7 +761,7 @@ fn solve_linear_system(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
             new_row
         })
         .collect();
-    
+
     // Forward elimination with partial pivoting
     for i in 0..n {
         // Find pivot row (row with largest absolute value in column i)
@@ -527,12 +773,12 @@ fn solve_linear_system(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
         }
         // Swap current row with pivot row
         augmented.swap(i, max_row);
-        
+
         // Check for singular or nearly singular matrix
         if augmented[i][i].abs() < 1e-12 {
             return None;
         }
-        
+
         // Eliminate below pivot
         for k in (i + 1)..n {
             let factor = augmented[k][i] / augmented[i][i];
@@ -541,19 +787,19 @@ fn solve_linear_system(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
             }
         }
     }
-    
+
     // Back substitution
     let mut x = vec![0.0; n];
     for i in (0..n).rev() {
         x[i] = augmented[i][n]; // Start with right-hand side
-        // Subtract contributions from already solved variables
+                                // Subtract contributions from already solved variables
         for j in (i + 1)..n {
             x[i] -= augmented[i][j] * x[j];
         }
         // Divide by diagonal coefficient
         x[i] /= augmented[i][i];
     }
-    
+
     Some(x)
 }
 
@@ -1342,7 +1588,8 @@ mod tests {
             // ("integral(0,1,0.01*x^(-x-1)*sin(70*x^2),dx)","0.0008853"), // 0.009762890909856766 xcas 9.76289091029919e-03 
             // ("integral(0,1,sin(70*sin(x*(-log(x,e))))/(100*(x^(x+1))),dx)","-0.001626241"), // 0.013761353877509794 xcas 1.37613538777818e-02
             ("integral(0,1,sin(((sqrt(x)*(-log(x,e)))^(1.0/10.0)))/((x^(1.0/10.0))*((-log(x,e))^(1.0/5.0))),dx)","0.974956209"),
-            ("integral(0,1,sin(30*(x^(1.0/20.0))*(-log(x,e)^((1.0/10.0))/(100*(x^(1.0/10.0))*((-log(x,e))^(1.0/5.0))+1))),dx)","0.325192767"),
+            // Parenthesize negative log as the base of the fractional power.
+            ("integral(0,1,sin(30*(x^(1.0/20.0))*((-log(x,e))^((1.0/10.0))/(100*(x^(1.0/10.0))*((-log(x,e))^(1.0/5.0))+1))),dx)","0.325192767"),
             ("integral(0,1,(x^2)*exp(x),dx)","0.718281828"),
             ("integral(0,1,((-log(x,e))^5)*(x^4),dx)","0.00768"),
             ("integral(0,pi/2,(sin(x)^6)*(cos(x)^6),dx)","0.007669904"),
@@ -1382,7 +1629,7 @@ mod tests {
             ("integral(1,5,log(x,e)/exp((x^2)),dx)","0.03588275"),
             ("integral(0,0.64,atan(x)/(x^(3.0/2.0)),dx)","1.561298647"),
             ("integral(0,0.64,atan(x)/sqrt(x),dx)","0.323946328"),
-            ("integral(0,1,1/x/exp((-log(x,e)^2)),dx)","0.886226925"),
+            ("integral(0,1,1/x/exp(log(x,e)^2),dx)","0.886226925"),
             ("integral(-1,2,x*abs(x),dx)","2.333333333"),
             ("integral(0,30,x/(5+x)*exp(-2*x/30),dx)","7.4028424"),
             ("integral(0.1,1,exp(x)/(x^3),dx)","59.82508398"),
@@ -1493,9 +1740,12 @@ mod tests {
         ];
 
         let mut parser = crate::parser::Context::new();
+        // This reference table contains rounded decimal values compared
+        // with a 1e-4 absolute tolerance; 192 bits is ample for its cases.
+        // Endpoint cancellation at large offsets has a separate test.
         for i in test_data {
             #[cfg(feature = "rug")]
-            let result = match crate::parser::eval(&mut parser, i.0, (2048 as isize) as u32) {
+            let result = match crate::parser::eval(&mut parser, i.0, 192) {
                 Ok(Some(result)) => result.get_value(),
                 Ok(None) => KalkValue::nan(),
                 Err(_err) => KalkValue::nan(),
@@ -1563,5 +1813,127 @@ mod tests {
 
         assert!(cmp(result.to_f64(), -1.4422495709));
         assert!(!result.has_imaginary());
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use crate::errors::KalkError;
+    use crate::{kalk_value::KalkValue, parser};
+
+    fn eval(ctx: &mut parser::Context, expr: &str) -> Result<KalkValue, KalkError> {
+        #[cfg(feature = "rug")]
+        let result = parser::eval(ctx, expr, 192);
+        #[cfg(not(feature = "rug"))]
+        let result = parser::eval(ctx, expr);
+        result.map(|value| value.expect("expected a value").get_value())
+    }
+
+    fn check(ctx: &mut parser::Context, expr: &str, want: f64, tolerance: f64) {
+        let value = eval(ctx, expr).unwrap_or_else(|e| panic!("{}: {}", expr, e));
+        assert!(
+            (value.to_f64() - want).abs() <= tolerance,
+            "{expr}: got {}, wanted {want}",
+            value.to_f64()
+        );
+        assert!(
+            !value.has_imaginary(),
+            "{}: unexpected imaginary term",
+            expr
+        );
+    }
+
+    #[test]
+    fn signed_integration_and_scope() {
+        let mut ctx = parser::Context::new();
+        check(&mut ctx, "integrate(1,0,x^2,dx)", -1.0 / 3.0, 1e-8);
+        check(&mut ctx, "x=7;integrate(0,1,x^2,dx);x", 7.0, 0.0);
+        check(&mut ctx, "dx=5;integrate(0,1,x dx);dx", 5.0, 0.0);
+        check(&mut ctx, "integrate(0,1,x dx)", 0.5, 1e-8);
+        let complex = eval(&mut ctx, "integrate(0,i,x,dx)").unwrap();
+        assert!((complex.to_f64() + 0.5).abs() <= 1e-8);
+        assert!(!complex.has_imaginary());
+    }
+
+    #[test]
+    fn divergence_and_narrow_peak() {
+        let mut ctx = parser::Context::new();
+        assert!(eval(&mut ctx, "integrate(0,1,1/x,dx)").is_err());
+        assert!(eval(&mut ctx, "integrate(0,1,1/(x-0.1)^2,dx)").is_err());
+        assert!(eval(&mut ctx, "integrate(-1,1,1/x,dx)").is_err());
+        check(
+            &mut ctx,
+            "integrate(0,1,exp(-1*((x-0.1234)*2000)^2),dx)",
+            std::f64::consts::PI.sqrt() / 2000.0,
+            1e-8,
+        );
+        check(&mut ctx, "integrate(0,1,1/sqrt(x),dx)", 2.0, 1e-7);
+    }
+
+    #[cfg(feature = "rug")]
+    #[test]
+    fn high_precision_endpoints() {
+        check(
+            &mut parser::Context::new(),
+            "integrate(1000000000000000000,1000000000000000001,1,dx)",
+            1.0,
+            1e-8,
+        );
+    }
+
+    #[test]
+    fn derivatives_resolve_steep_slopes_but_not_cusps() {
+        let mut ctx = parser::Context::new();
+        check(&mut ctx, "f(x)=exp(1000000*x);f'(0)", 1000000.0, 0.01);
+        check(&mut ctx, "p(x)=x^3;p''(2)", 12.0, 1e-5);
+        assert!(eval(&mut ctx, "g(x)=abs(x);g'(0)").is_err());
+        assert!(eval(&mut ctx, "g(x)=0.000000000001*abs(x);g'(0)").is_err());
+        check(&mut ctx, "q(x)=exp(x^2);q'(0)", 0.0, 1e-10);
+    }
+
+    #[test]
+    fn matrix_derivatives_are_preserved() {
+        let value = eval(&mut parser::Context::new(), "f(x)=[x,x^2;x^2,x];f'(3)").unwrap();
+        let KalkValue::Matrix(rows) = value else {
+            panic!("expected matrix")
+        };
+        for (value, wanted) in rows.iter().flatten().zip([1.0, 6.0, 6.0, 1.0]) {
+            assert!((value.to_f64() - wanted).abs() <= 1e-8);
+        }
+    }
+
+    #[test]
+    fn scalar_and_system_solver_require_real_convergence() {
+        let mut ctx = parser::Context::new();
+        assert!(eval(&mut ctx, "exp(x)=0").is_err());
+        check(&mut ctx, "0.000000001*x^2=0", 0.0, 1e-8);
+        assert!(eval(&mut ctx, "{x+i=1;y=1}").is_err());
+        assert!(eval(&mut ctx, "{(0/0)=x;y=1}").is_err());
+        for (expression, expected) in [
+            ("{0.00000000001*(x-2)=0;y=1}", [2.0, 1.0]),
+            ("{x=2*y;y=100000000}", [200_000_000.0, 100_000_000.0]),
+        ] {
+            let KalkValue::Vector(values) = eval(&mut ctx, expression).unwrap() else {
+                panic!("expected vector")
+            };
+            assert_eq!(values.len(), 2);
+            for (value, wanted) in values.iter().zip(expected) {
+                assert!((value.to_f64() - wanted).abs() <= 1e-7);
+            }
+        }
+    }
+
+    #[test]
+    fn inverse_of_order_sensitive_and_nested_operations() {
+        for (expr, expected) in [
+            ("unit foo=10/m;2foo to m", 5.0),
+            ("unit foo=(m+3);5foo to m", 2.0),
+            ("unit foo=-(m+3);-8foo to m", 5.0),
+            ("unit foo=m^-1;2foo to m", 0.5),
+            ("unit foo=(m+2)^2;25foo to m", 3.0),
+            ("unit foo=2^m;16foo to m", 4.0),
+        ] {
+            check(&mut parser::Context::new(), expr, expected, 1e-8);
+        }
     }
 }

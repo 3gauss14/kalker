@@ -58,15 +58,20 @@ fn matrix_value(a: &Matrix) -> KalkValue {
     )
 }
 
-fn tolerance(a: &Matrix) -> f64 {
+fn tolerance(a: &Matrix, columns: usize) -> KalkFloat {
     #[cfg(feature = "rug")]
     let epsilon = {
-        let bits = a.iter().flatten().map(KalkFloat::prec).min().unwrap_or(53);
-        2.0_f64.powi(1 - bits.min(1024) as i32)
+        let bits = a
+            .iter()
+            .flat_map(|row| &row[..columns])
+            .map(KalkFloat::prec)
+            .min()
+            .unwrap_or(53);
+        float!(1) >> bits.saturating_sub(1)
     };
     #[cfg(not(feature = "rug"))]
     let epsilon = f64::EPSILON;
-    8.0 * a.len().max(a[0].len()) as f64 * epsilon
+    epsilon * (8.0 * a.len().max(columns) as f64)
 }
 
 fn magnitude_cmp(a: &KalkFloat, b: &KalkFloat) -> std::cmp::Ordering {
@@ -91,10 +96,11 @@ fn reduce(
     mut a: Matrix,
     columns: usize,
     trace: &mut Option<Vec<KalkValue>>,
+    track_rhs_scale: bool,
 ) -> Result<(Matrix, Vec<usize>), KalkError> {
     snapshot(&a, trace)?;
     let rows = a.len();
-    let tol = tolerance(&a);
+    let tol = tolerance(&a, columns);
     let thresholds = (0..columns)
         .map(|col| {
             let maximum = a
@@ -102,7 +108,7 @@ fn reduce(
                 .map(|row| &row[col])
                 .max_by(|a, b| magnitude_cmp(a, b))
                 .expect("non-empty matrix");
-            maximum.clone().abs() * tol
+            maximum.clone().abs() * &tol
         })
         .collect::<Vec<_>>();
     let mut pivot_row = 0;
@@ -137,8 +143,13 @@ fn reduce(
         }
         let pivot = a[pivot_row][col].clone();
         if pivot != 1.0 {
-            for entry in &mut a[pivot_row] {
-                *entry = entry.clone() / pivot.clone();
+            for (col, entry) in a[pivot_row].iter_mut().enumerate() {
+                let divisor = if track_rhs_scale && col == columns + 1 {
+                    pivot.clone().abs()
+                } else {
+                    pivot.clone()
+                };
+                *entry = entry.clone() / divisor;
                 if !entry.is_finite() {
                     return Err(failure("non-finite intermediate in row reduction"));
                 }
@@ -152,8 +163,13 @@ fn reduce(
             if row == pivot_row || factor == 0.0 {
                 continue;
             }
-            for (entry, pivot_entry) in a[row].iter_mut().zip(&normalized_pivot) {
-                *entry = entry.clone() - factor.clone() * pivot_entry.clone();
+            for (col, (entry, pivot_entry)) in a[row].iter_mut().zip(&normalized_pivot).enumerate()
+            {
+                *entry = if track_rhs_scale && col == columns + 1 {
+                    entry.clone() + factor.clone().abs() * pivot_entry.clone()
+                } else {
+                    entry.clone() - factor.clone() * pivot_entry.clone()
+                };
                 if !entry.is_finite() {
                     return Err(failure("non-finite intermediate in row reduction"));
                 }
@@ -183,9 +199,9 @@ fn reduce(
 
 /// Reduced row echelon form of a finite, real, unitless matrix.
 pub fn rref(x: KalkValue) -> Result<KalkValue, KalkError> {
-    let a = real_matrix(x)?;
+    let a = real_matrix_or_row(x)?;
     let columns = a[0].len();
-    let (a, _) = reduce(a, columns, &mut None)?;
+    let (a, _) = reduce(a, columns, &mut None, false)?;
     Ok(matrix_value(&a))
 }
 
@@ -193,9 +209,9 @@ pub fn rref(x: KalkValue) -> Result<KalkValue, KalkError> {
 /// cleanup. The last snapshot is the result returned by rref.
 pub fn rref_steps(x: KalkValue) -> Result<KalkValue, KalkError> {
     let mut trace = Some(Vec::new());
-    let a = real_matrix(x)?;
+    let a = real_matrix_or_row(x)?;
     let columns = a[0].len();
-    reduce(a, columns, &mut trace)?;
+    reduce(a, columns, &mut trace, false)?;
     Ok(KalkValue::Vector(trace.unwrap_or_default()))
 }
 
@@ -203,7 +219,7 @@ pub fn rref_steps(x: KalkValue) -> Result<KalkValue, KalkError> {
 pub fn rank(x: KalkValue) -> Result<KalkValue, KalkError> {
     let a = real_matrix_or_row(x)?;
     let columns = a[0].len();
-    let (_, pivots) = reduce(a, columns, &mut None)?;
+    let (_, pivots) = reduce(a, columns, &mut None, false)?;
     Ok(KalkValue::from(pivots.len() as f64))
 }
 
@@ -239,7 +255,7 @@ pub fn inv(x: KalkValue) -> Result<KalkValue, KalkError> {
     for (i, row) in a.iter_mut().enumerate() {
         row.extend(identity_row(i, n));
     }
-    let (a, pivots) = reduce(a, n, &mut None)?;
+    let (a, pivots) = reduce(a, n, &mut None, false)?;
     if pivots.len() != n {
         return Err(failure("matrix is singular at the current precision"));
     }
@@ -290,20 +306,17 @@ pub fn linsolve(x: KalkValue, b: KalkValue) -> Result<KalkValue, KalkError> {
             "right-hand side length must equal the number of rows of A",
         ));
     }
-    let rhs_scale = rhs
-        .iter()
-        .max_by(|a, b| magnitude_cmp(a, b))
-        .expect("non-empty matrix")
-        .clone()
-        .abs();
+    let tol = tolerance(&a, columns);
     for (row, value) in a.iter_mut().zip(rhs) {
-        row.push(value);
+        // Propagate the sum of magnitudes through the same row operations
+        // to bound local cancellation without borrowing unrelated row scales.
+        row.push(value.clone());
+        row.push(value.abs());
     }
-    let rhs_threshold = rhs_scale * tolerance(&a);
-    let (a, pivots) = reduce(a, columns, &mut None)?;
+    let (a, pivots) = reduce(a, columns, &mut None, true)?;
     if a[pivots.len()..]
         .iter()
-        .any(|row| row[columns].clone().abs() > rhs_threshold)
+        .any(|row| row[columns].clone().abs() > row[columns + 1].clone() * &tol)
     {
         return Err(failure("linear system is inconsistent (no solutions)"));
     }
@@ -408,7 +421,7 @@ fn dot(a: &[KalkFloat], b: &[KalkFloat]) -> KalkFloat {
 /// vectors are columns. Reject linearly dependent columns.
 pub fn orthogonalize(x: KalkValue) -> Result<KalkValue, KalkError> {
     let a = real_matrix(x)?;
-    let tol = tolerance(&a);
+    let tol = tolerance(&a, a[0].len());
     let (rows, cols) = (a.len(), a[0].len());
     if cols > rows {
         return Err(failure(
@@ -442,7 +455,7 @@ pub fn orthogonalize(x: KalkValue) -> Result<KalkValue, KalkError> {
             }
         }
         let norm = dot(&v, &v).sqrt();
-        if !norm.is_finite() || norm <= initial_norm * tol {
+        if !norm.is_finite() || norm <= initial_norm * &tol {
             return Err(failure(
                 "the columns are linearly dependent at the current precision",
             ));

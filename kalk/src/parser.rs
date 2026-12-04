@@ -60,6 +60,10 @@ impl Context {
         context
     }
 
+    pub fn has_variable(&mut self, name: &str) -> bool {
+        self.symbol_table.get_mut().contains_var(name)
+    }
+
     pub fn set_angle_unit(mut self, unit: &str) -> Self {
         self.angle_unit = unit.into();
 
@@ -114,7 +118,7 @@ pub fn eval(
             expr,
             context.symbol_table.get_mut(),
             &context.angle_unit,
-            &context.tokens,
+            &context.tokens[context.current_stmt_start_pos..],
         )
     } else {
         None
@@ -152,6 +156,15 @@ pub fn eval(
 ///
 /// `None` will be returned if the last statement is a declaration.
 pub fn parse(context: &mut Context, input: &str) -> Result<Vec<Stmt>, KalkError> {
+    let original = context.symbol_table.get_mut().clone();
+    let result = parse_inner(context, input);
+    if result.is_err() {
+        *context.symbol_table.get_mut() = original;
+    }
+    result
+}
+
+fn parse_inner(context: &mut Context, input: &str) -> Result<Vec<Stmt>, KalkError> {
     let mut lexer = Lexer::new(input);
     context.tokens = lexer.lex();
     context.pos = 0;
@@ -330,67 +343,56 @@ fn parse_and(context: &mut Context) -> Result<Expr, KalkError> {
 
 fn parse_comparison(context: &mut Context) -> Result<Expr, KalkError> {
     let at_start_of_line = context.current_stmt_start_pos == context.pos;
-    let mut left = parse_shift(context)?;
+    let mut operand = parse_shift(context)?;
+    let mut comparisons = None;
 
-    // Equality check
-    while match_token(context, TokenKind::Equals)
-        || match_token(context, TokenKind::NotEquals)
-        || match_token(context, TokenKind::GreaterThan)
-        || match_token(context, TokenKind::LessThan)
-        || match_token(context, TokenKind::GreaterOrEquals)
-        || match_token(context, TokenKind::LessOrEquals)
-    {
+    while matches!(
+        peek(context).kind,
+        TokenKind::Equals
+            | TokenKind::NotEquals
+            | TokenKind::GreaterThan
+            | TokenKind::LessThan
+            | TokenKind::GreaterOrEquals
+            | TokenKind::LessOrEquals
+    ) {
         let op = advance(context).kind;
-
-        if let (true, Some((identifier, parameters))) =
-            (at_start_of_line, analysis::is_fn_decl(&left))
+        if at_start_of_line
+            && comparisons.is_none()
+            && op == TokenKind::Equals
+            && context
+                .tokens
+                .get(context.current_stmt_start_pos + 1)
+                .is_some_and(|token| token.kind == TokenKind::OpenParenthesis)
         {
-            context.symbol_table.get_mut().set(Stmt::FnDecl(
-                identifier.clone(),
-                parameters.clone(),
-                Box::new(Expr::Literal(crate::float!(1f64))),
-            ));
-            let right = if match_token(context, TokenKind::OpenBrace) {
-                parse_piecewise(context)?
-            } else {
-                parse_expr(context)?
-            };
-            let fn_decl = Stmt::FnDecl(identifier, parameters, Box::new(right));
-
-            // Hack to return a statement...
-            return Err(KalkError::WasStmt(fn_decl));
-        };
-
-        let right = parse_comparison(context)?;
-
-        left = match right {
-            Expr::Binary(
-                inner_left,
-                inner_op @ (TokenKind::Equals
-                | TokenKind::NotEquals
-                | TokenKind::GreaterThan
-                | TokenKind::LessThan
-                | TokenKind::GreaterOrEquals
-                | TokenKind::LessOrEquals),
-                inner_right,
-            ) => Expr::Binary(
-                Box::new(Expr::Binary(
-                    Box::new(left),
-                    op,
-                    Box::new(*inner_left.clone()),
-                )),
-                TokenKind::And,
-                Box::new(Expr::Binary(
-                    Box::new(*inner_left),
-                    inner_op,
-                    Box::new(*inner_right),
-                )),
-            ),
-            _ => Expr::Binary(Box::new(left), op, Box::new(right)),
+            if let Some((identifier, parameters)) = analysis::is_fn_decl(&operand)? {
+                context.symbol_table.get_mut().set(Stmt::FnDecl(
+                    identifier.clone(),
+                    parameters.clone(),
+                    Box::new(Expr::Literal(crate::float!(1f64))),
+                ));
+                let right = if match_token(context, TokenKind::OpenBrace) {
+                    parse_piecewise(context)?
+                } else {
+                    parse_expr(context)?
+                };
+                return Err(KalkError::WasStmt(Stmt::FnDecl(
+                    identifier,
+                    parameters,
+                    Box::new(right),
+                )));
+            }
         }
+
+        let right = parse_shift(context)?;
+        let comparison = Expr::Binary(Box::new(operand), op, Box::new(right.clone()));
+        comparisons = Some(match comparisons {
+            Some(left) => Expr::Binary(Box::new(left), TokenKind::And, Box::new(comparison)),
+            None => comparison,
+        });
+        operand = right;
     }
 
-    Ok(left)
+    Ok(comparisons.unwrap_or(operand))
 }
 
 fn parse_shift(context: &mut Context) -> Result<Expr, KalkError> {
@@ -411,7 +413,9 @@ fn parse_to(context: &mut Context) -> Result<Expr, KalkError> {
 
     if match_token(context, TokenKind::ToKeyword) {
         advance(context);
-        let right = Expr::Var(Identifier::from_full_name(&advance(context).value)); // Parse this as a variable for now.
+        let right = Expr::Var(Identifier::from_full_name(
+            &consume(context, TokenKind::Identifier)?.value,
+        ));
 
         return Ok(Expr::Binary(
             Box::new(left),
@@ -439,13 +443,6 @@ fn parse_term(context: &mut Context) -> Result<Expr, KalkError> {
 
 fn parse_factor(context: &mut Context) -> Result<Expr, KalkError> {
     let mut left = parse_unit(context)?;
-
-    if let Expr::Unary(TokenKind::Percent, percent_left) = left.clone() {
-        let try_parse = parse_unit(context);
-        if try_parse.is_ok() {
-            left = Expr::Binary(percent_left, TokenKind::Percent, Box::new(try_parse?));
-        }
-    }
 
     while match_token(context, TokenKind::Star)
         || match_token(context, TokenKind::Slash)
@@ -478,7 +475,7 @@ fn parse_factor(context: &mut Context) -> Result<Expr, KalkError> {
 }
 
 fn parse_unit(context: &mut Context) -> Result<Expr, KalkError> {
-    let expr = parse_exponent(context)?;
+    let expr = parse_unary(context)?;
 
     if match_token(context, TokenKind::Identifier) {
         let peek = &peek(context).value.clone();
@@ -494,11 +491,11 @@ fn parse_unit(context: &mut Context) -> Result<Expr, KalkError> {
 }
 
 fn parse_exponent(context: &mut Context) -> Result<Expr, KalkError> {
-    let left = parse_unary(context)?;
+    let left = parse_postfix(context)?;
 
     if match_token(context, TokenKind::Power) {
         let op = advance(context).kind;
-        let right = Box::new(parse_exponent(context)?);
+        let right = Box::new(parse_unary(context)?);
 
         return Ok(Expr::Binary(Box::new(left), op, right));
     }
@@ -514,31 +511,45 @@ fn parse_unary(context: &mut Context) -> Result<Expr, KalkError> {
         return Ok(Expr::Unary(op, expr));
     }
 
-    let expr = parse_indexer(context)?;
-    if match_token(context, TokenKind::Percent) {
-        Ok(Expr::Unary(advance(context).kind, Box::new(expr)))
-    } else {
-        Ok(expr)
-    }
+    parse_exponent(context)
 }
 
-fn parse_indexer(context: &mut Context) -> Result<Expr, KalkError> {
-    let left = parse_factorial(context)?;
-
-    if match_token(context, TokenKind::OpenDoubleBracket) {
-        advance(context);
-        let mut indexes = vec![parse_expr(context)?];
-        while match_token(context, TokenKind::Comma) {
+fn parse_postfix(context: &mut Context) -> Result<Expr, KalkError> {
+    let mut value = parse_factorial(context)?;
+    loop {
+        if match_token(context, TokenKind::OpenDoubleBracket) {
             advance(context);
-            indexes.push(parse_expr(context)?);
+            let mut indexes = vec![parse_expr(context)?];
+            while match_token(context, TokenKind::Comma) {
+                advance(context);
+                indexes.push(parse_expr(context)?);
+            }
+            consume(context, TokenKind::ClosedDoubleBracket)?;
+            value = Expr::Indexer(Box::new(value), indexes);
+        } else if match_token(context, TokenKind::Transpose) {
+            advance(context);
+            value = Expr::FnCall(Identifier::from_full_name("transpose"), vec![value]);
+        } else if match_token(context, TokenKind::Percent)
+            && peek(context).value != "mod"
+            && !matches!(
+                peek_next(context).kind,
+                TokenKind::Identifier
+                    | TokenKind::Literal
+                    | TokenKind::OpenParenthesis
+                    | TokenKind::OpenBracket
+                    | TokenKind::OpenFloor
+                    | TokenKind::OpenCeil
+                    | TokenKind::OpenBrace
+                    | TokenKind::True
+                    | TokenKind::False
+            )
+        {
+            advance(context);
+            value = Expr::Unary(TokenKind::Percent, Box::new(value));
+        } else {
+            return Ok(value);
         }
-
-        consume(context, TokenKind::ClosedDoubleBracket)?;
-
-        return Ok(Expr::Indexer(Box::new(left), indexes));
     }
-
-    Ok(left)
 }
 
 fn parse_factorial(context: &mut Context) -> Result<Expr, KalkError> {
@@ -593,9 +604,18 @@ fn parse_group_fn(context: &mut Context) -> Result<Expr, KalkError> {
 
 fn parse_vector(context: &mut Context) -> Result<Expr, KalkError> {
     let kind = advance(context).kind;
-    if match_token(context, TokenKind::ClosedBracket) {
+    let closing = match kind {
+        TokenKind::OpenBracket => TokenKind::ClosedBracket,
+        TokenKind::OpenParenthesis => TokenKind::ClosedParenthesis,
+        TokenKind::OpenCeil => TokenKind::ClosedCeil,
+        TokenKind::OpenFloor => TokenKind::ClosedFloor,
+        TokenKind::Pipe => TokenKind::Pipe,
+        _ => unreachable!(),
+    };
+    if matches!(kind, TokenKind::OpenBracket | TokenKind::OpenParenthesis)
+        && match_token(context, closing)
+    {
         advance(context);
-
         return Ok(Expr::Vector(vec![]));
     }
 
@@ -637,17 +657,10 @@ fn parse_vector(context: &mut Context) -> Result<Expr, KalkError> {
         items_in_row += 1;
     }
 
-    if peek(context).kind == TokenKind::Eof {
-        return Err(KalkError::Expected(String::from(
-            "Closing group symbol, eg. )",
-        )));
-    }
-
     if kind == TokenKind::OpenBracket {
         skip_newlines(context);
     }
-
-    advance(context);
+    consume(context, closing)?;
 
     if rows.len() == 1 {
         let mut values = rows.pop().unwrap();
@@ -686,10 +699,7 @@ fn parse_equation_system(context: &mut Context) -> Result<Expr, KalkError> {
 
 // Only these built-ins accept function names as arguments; do not make a bare
 // function a first-class value in the rest of Kalker.
-fn parse_quadrature_call(
-    context: &mut Context,
-    identifier: Identifier,
-) -> Result<Expr, KalkError> {
+fn parse_quadrature_call(context: &mut Context, identifier: Identifier) -> Result<Expr, KalkError> {
     let ending = match advance(context).kind {
         TokenKind::OpenParenthesis => TokenKind::ClosedParenthesis,
         TokenKind::OpenBrace => TokenKind::ClosedBrace,
@@ -698,14 +708,17 @@ fn parse_quadrature_call(
     let mut args = Vec::new();
     skip_newlines(context);
     while !match_token(context, ending) {
-        if let Some(variable) = interpreter::quadrature_variable(&identifier.full_name, args.len()) {
+        if let Some(variable) = interpreter::quadrature_variable(&identifier.full_name, args.len())
+        {
             let next_name = peek(context).value.clone();
             let is_named_function = match_token(context, TokenKind::Identifier)
                 && next_name != variable
                 && matches!(peek_next(context).kind, TokenKind::Comma)
                 && context.symbol_table.get_mut().contains_fn(&next_name);
             if is_named_function {
-                args.push(Expr::Var(Identifier::from_full_name(&advance(context).value)));
+                args.push(Expr::Var(Identifier::from_full_name(
+                    &advance(context).value,
+                )));
             } else {
                 context.quadrature_variables.push(variable);
                 let result = parse_expr(context);
@@ -734,7 +747,11 @@ fn parse_identifier(context: &mut Context) -> Result<Expr, KalkError> {
     if explicit_call && interpreter::quadrature_variable(&identifier.full_name, 0).is_some() {
         return parse_quadrature_call(context, identifier);
     }
-    if !explicit_call && context.quadrature_variables.contains(&identifier.full_name.as_str()) {
+    if !explicit_call
+        && context
+            .quadrature_variables
+            .contains(&identifier.full_name.as_str())
+    {
         return Ok(Expr::Var(identifier));
     }
 
@@ -818,6 +835,13 @@ fn parse_identifier(context: &mut Context) -> Result<Expr, KalkError> {
         }
 
         if let Some(log_base) = log_base {
+            if arguments.len() != 1 {
+                return Err(KalkError::IncorrectAmountOfArguments(
+                    1,
+                    identifier.full_name,
+                    arguments.len(),
+                ));
+            }
             let log_arg = arguments.remove(0);
             Ok(Expr::FnCall(
                 Identifier::from_full_name("log"),
@@ -879,46 +903,31 @@ fn skip_newlines(context: &mut Context) {
 }
 
 fn string_to_num(value: &str) -> Result<KalkFloat, KalkError> {
-    #[cfg(feature = "rug")]
-    use rug::ops::Pow;
-
-    if value.contains('E') {
-        let parts = value.split('E').collect::<Vec<_>>();
-        let left = crate::float!(string_to_num(parts[0])?);
-        let right = crate::float!(string_to_num(parts[1])?);
-
-        #[cfg(feature = "rug")]
-        return Ok(left * 10.pow(right));
-
-        #[cfg(not(feature = "rug"))]
-        return Ok(left * 10_f64.powf(right));
-    }
-
-    let base = get_base(value)?;
-
-    if base > 36 {
-        return Err(KalkError::InvalidNumberLiteral(value.into()));
-    }
-    if let Some(result) = crate::radix::parse_float_radix(&value.replace(' ', ""), base) {
-        Ok(crate::float!(result))
+    let normalized: String = value.chars().filter(|c| !c.is_whitespace()).collect();
+    let (digits, base) = if let Some((digits, base)) = normalized.split_once('_') {
+        (
+            digits,
+            base.parse::<u8>()
+                .map_err(|_| KalkError::UnrecognizedBase)?,
+        )
     } else {
-        Err(KalkError::InvalidNumberLiteral(value.into()))
-    }
-}
-
-fn get_base(value: &str) -> Result<u8, KalkError> {
-    let underscore_pos = if let Some(i) = value.find('_') {
-        i
-    } else {
-        return Ok(10);
+        (normalized.as_str(), 10)
     };
 
-    let subscript = value.chars().skip(underscore_pos + 1usize);
-    if let Some(base) = crate::text_utils::parse_subscript(subscript) {
-        Ok(base)
+    let valid = if base == 10 {
+        !digits.is_empty()
     } else {
-        Err(KalkError::UnrecognizedBase)
+        (2..=36).contains(&base)
+            && digits.chars().any(|c| c.is_digit(base as u32))
+            && digits.chars().filter(|&c| c == '.').count() <= 1
+            && digits.chars().all(|c| c == '.' || c.is_digit(base as u32))
+    };
+    if valid {
+        if let Some(result) = crate::radix::parse_float_radix(digits, base) {
+            return Ok(crate::float!(result));
+        }
     }
+    Err(KalkError::InvalidNumberLiteral(value.into()))
 }
 
 #[cfg(test)]

@@ -37,32 +37,50 @@ impl Fraction {
 
     fn decimal(text: &str) -> Option<Self> {
         let text = text.trim();
-        let magnitude = text.strip_prefix('-').unwrap_or(text);
+        let (mantissa, exponent) = match text.find(['e', 'E']) {
+            Some(i) => (&text[..i], text[i + 1..].parse::<i32>().ok()?),
+            None => (text, 0),
+        };
+        let magnitude = mantissa.strip_prefix('-').unwrap_or(mantissa);
         let mut after_dot = false;
-        let mut digits = 0;
+        let mut seen_digit = false;
         let mut n = 0_i128;
-        let mut d = 1_i128;
+        let mut decimal_places = 0_i32;
         for c in magnitude.bytes() {
             if c == b'.' && !after_dot {
                 after_dot = true;
             } else if c.is_ascii_digit() {
-                digits += 1;
-                // Short decimal literals survive the AST's float conversion.
-                if digits > 12 {
-                    return None;
-                }
-                n = n * 10 + i128::from(c - b'0');
+                seen_digit = true;
+                n = n.checked_mul(10)?.checked_add(i128::from(c - b'0'))?;
                 if after_dot {
-                    d *= 10;
+                    decimal_places = decimal_places.checked_add(1)?;
                 }
             } else {
                 return None;
             }
         }
-        if digits == 0 {
+        if !seen_digit {
             return None;
         }
-        Self::new(if text.starts_with('-') { -n } else { n }, d)
+        if n == 0 {
+            return Some(Self(0, 1));
+        }
+        let mut scale = decimal_places.checked_sub(exponent)?;
+        while scale > 0 && n % 10 == 0 {
+            n /= 10;
+            scale -= 1;
+        }
+        if mantissa.starts_with('-') {
+            n = -n;
+        }
+        if scale < 0 {
+            Self::new(
+                n.checked_mul(10_i128.checked_pow(scale.unsigned_abs())?)?,
+                1,
+            )
+        } else {
+            Self::new(n, 10_i128.checked_pow(scale as u32)?)
+        }
     }
 
     fn add(self, b: Self) -> Option<Self> {
@@ -436,14 +454,15 @@ fn simplify(
     expr: &Expr,
     symbols: &SymbolTable,
     angle_unit: &str,
+    literals: &BTreeMap<u64, Option<Fraction>>,
     budget: &mut usize,
 ) -> Option<Exact> {
     *budget = budget.checked_sub(1)?;
-    let mut visit = |e| simplify(e, symbols, angle_unit, budget);
+    let mut visit = |e| simplify(e, symbols, angle_unit, literals, budget);
     match expr {
         Expr::Literal(n) => Some(Exact::term(
             ONE,
-            Fraction::decimal(&primitive!(n).to_string())?,
+            literals.get(&primitive!(n).to_bits()).copied().flatten()?,
         )),
         Expr::Group(expr) => visit(expr),
         Expr::Var(identifier) if symbols.get_var(&identifier.full_name).is_none() => {
@@ -495,15 +514,25 @@ pub(crate) fn exact_form(
     angle_unit: &str,
     tokens: &[Token],
 ) -> Option<(String, f64)> {
-    // Checking lexemes first prevents a long decimal rounded to 2 from
-    // acquiring the identity for zeta(2).
-    if !tokens
-        .iter()
-        .filter(|t| t.kind == TokenKind::Literal)
-        .all(|t| Fraction::decimal(&t.value).is_some())
-    {
-        return None;
+    // Recover exact decimal values from source, never from a formatted
+    // approximation. If distinct literals collapse to the same binary64
+    // key we cannot tell which occurrence the AST retained, so abstain.
+    let mut literals: BTreeMap<u64, Option<Fraction>> = BTreeMap::new();
+    for token in tokens.iter().filter(|t| t.kind == TokenKind::Literal) {
+        let number = token.value.parse::<f64>().ok()?;
+        if !number.is_finite() {
+            return None;
+        }
+        let exact = Fraction::decimal(&token.value)?;
+        literals
+            .entry(number.to_bits())
+            .and_modify(|previous| {
+                if *previous != Some(exact) {
+                    *previous = None;
+                }
+            })
+            .or_insert(Some(exact));
     }
-    let exact = simplify(expr, symbols, angle_unit, &mut 128)?;
+    let exact = simplify(expr, symbols, angle_unit, &literals, &mut 128)?;
     Some((exact.display(), exact.numeric()))
 }

@@ -30,7 +30,16 @@ impl C {
     }
 
     fn ln(self) -> Self {
-        Self(self.abs().ln(), self.1.atan2(self.0))
+        let (a, b) = (self.0.abs(), self.1.abs());
+        let large = a.max(b);
+        let small = a.min(b);
+        // The components can be finite even when their norm exceeds binary64.
+        let log_norm = if large == 0.0 {
+            f64::NEG_INFINITY
+        } else {
+            large.ln() + 0.5 * (small / large).powi(2).ln_1p()
+        };
+        Self(log_norm, self.1.atan2(self.0))
     }
 
     fn ln_one_minus(self) -> Self {
@@ -332,7 +341,14 @@ pub fn polylog(order: KalkValue, argument: KalkValue) -> Result<KalkValue, KalkE
         if z == C::ONE {
             return Err(range_error("polylog(0, z) is singular at z = 1"));
         }
-        return into_value(z.div(C::ONE - z));
+        let denominator = C::ONE - z;
+        // For large z, avoid summing huge components in complex division.
+        // Keep the original form for small z (avoiding cancellation near zero).
+        return into_value(if z.abs() >= 2.0 {
+            C::ONE.div(denominator) - C::ONE
+        } else {
+            z.div(denominator)
+        });
     }
     if z == C::ONE && exact_integer_argument {
         // Special value in the order variable, analytically continued from Re(s) > 1.

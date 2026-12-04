@@ -1,4 +1,7 @@
-use crate::{kalk_value::{KalkFloat, KalkValue}, lexer::TokenKind};
+use crate::{
+    kalk_value::{KalkFloat, KalkValue},
+    lexer::TokenKind,
+};
 
 /// A tree structure of a statement.
 #[derive(Debug, Clone, PartialEq)]
@@ -42,6 +45,10 @@ pub struct RangedVar {
     pub name: String,
     pub max: Expr,
     pub min: Expr,
+    /// Whether the original lower bound excludes equality.
+    pub strict_min: bool,
+    /// Whether the original upper bound excludes equality.
+    pub strict_max: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +103,45 @@ impl Identifier {
         } else {
             None
         }
+    }
+}
+
+pub(crate) fn references_variable(expr: &Expr, name: &str) -> bool {
+    match expr {
+        Expr::Var(identifier) => identifier.full_name == name,
+        Expr::Binary(left, _, right) | Expr::Equation(left, right, _) => {
+            references_variable(left, name) || references_variable(right, name)
+        }
+        Expr::Unary(_, value) | Expr::Group(value) | Expr::Unit(_, value) => {
+            references_variable(value, name)
+        }
+        Expr::Vector(values) | Expr::FnCall(_, values) => {
+            values.iter().any(|value| references_variable(value, name))
+        }
+        Expr::Matrix(rows) => rows
+            .iter()
+            .flatten()
+            .any(|value| references_variable(value, name)),
+        Expr::Indexer(value, indices) => {
+            references_variable(value, name)
+                || indices.iter().any(|index| references_variable(index, name))
+        }
+        Expr::Piecewise(pieces) => pieces.iter().any(|piece| {
+            references_variable(&piece.expr, name) || references_variable(&piece.condition, name)
+        }),
+        Expr::Comprehension(value, conditions, bounds) => {
+            references_variable(value, name)
+                || conditions
+                    .iter()
+                    .any(|condition| references_variable(condition, name))
+                || bounds.iter().any(|bound| {
+                    references_variable(&bound.min, name) || references_variable(&bound.max, name)
+                })
+        }
+        Expr::EquationSystem(equations, _) => equations.iter().any(|(left, right)| {
+            references_variable(left, name) || references_variable(right, name)
+        }),
+        Expr::Literal(_) | Expr::Boolean(_) | Expr::Preevaluated(_) => false,
     }
 }
 

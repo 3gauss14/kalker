@@ -9,15 +9,8 @@ A web component built with Svelte that uses the kalk library (WebAssembly).
 ## Installation & Setup
  `npm install --save @paddim8/kalk-component`
 
-### Module
-```js
-import { KalkCalculator, ConsoleLine } from "@paddim8/kalk-component"
-```
-If your bundler doesn't include all the files in the output folder,
-you may need to eg. modify your build script to copy them over manually.
-I am not aware of a better way.
+Add the browser bundle as a script:
 
-### Or only with HTML
 ```html
 <script type="text/javascript" src="some/path/bundle.js"></script>
 ```
@@ -48,3 +41,25 @@ The colours in the component can be changed by using these attributes.
     linkcolor="cornflowerblue"
     backgroundcolor="#424242" />
 ```
+## Build this fork from source
+
+Build the WebAssembly engine from this checkout first, then build the web UI:
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-pack --version 0.13.1 --locked
+wasm-pack build kalk --target web -- --locked --no-default-features
+npm --prefix web ci
+npm --prefix web test
+npm --prefix web run build
+```
+
+Serve `web/public` over HTTP. Deploy the entire `web/public/build` directory
+together: Webpack loads additional JavaScript chunks and a WebAssembly file.
+The published upstream packages are not required for this source build.
+
+The calculator runs in a dedicated Web Worker. Successful calculations keep
+their variables and functions. A calculation that runs longer than five
+seconds is stopped; use Cancel or Escape to stop it sooner. Stopping a
+calculation also resets variables and functions, and the UI tells you when
+this happens.

@@ -54,17 +54,25 @@ Pre-compiled binaries for Linux, Windows, and macOS (64-bit) are available in th
 
 ## Compiling
 
-**Minimum rust version: v1.36.0**. Make sure you have `diffutils` `gcc` `make` and `m4` installed. **If you use windows:** [follow the instructions here](https://docs.rs/gmp-mpfr-sys/1.2.3/gmp_mpfr_sys/index.html#building-on-windows) (don't forget to install `mingw-w64-x86_64-rust` in MSYS2).
+Use stable Rust from rustup and install `gcc`, `make`, `m4`, and `diffutils`.
+On Windows, use an MSYS2 toolchain compatible with GMP/MPFR; see the
+[gmp-mpfr-sys build instructions](https://docs.rs/gmp-mpfr-sys/1.6.8/gmp_mpfr_sys/#building-on-windows).
 
-### Cargo
+### Build this fork
 
-Run `cargo install kalker`
+From the repository root:
 
-### Manually
+```sh
+cargo build --locked --release -p kalker
+```
 
-1. Go into the `cli` directory.
-2. Run `cargo build --release`
-3. Grab the binary from `targets/release`
+The binary is in `target/release` (`kalker.exe` on Windows). The registry command
+`cargo install kalker` installs the upstream package, not this checkout. This
+fork keeps the upstream application and installer identities for drop-in
+use; for a side-by-side installation, keep the standalone binaries in
+separate directories. Windows and Android package updates still require
+compatible signing and package identities.
+
 
 # Libraries
 
@@ -77,6 +85,12 @@ There are currently three different libraries related to kalker.
 # Syntax
 
 A complete reference can be found on [the website](https://kalker.xyz).
+
+Scientific notation accepts either case (for example `1e3`, `1E+3`).
+Write multiplication by Euler's constant explicitly as `3*e` when a following
+digit could look like part of an exponent. Exponentiation binds before unary
+minus: `-2^2` is `-4`, whereas `(-2)^2` is `4`. Use `mod` if a remainder with a
+signed right operand would be ambiguous with postfix percentage syntax.
 
 Use `zeta(s)` for the Riemann zeta function, for example `zeta(2)`,
 `zeta(-1)`, or `zeta(0.5+14i)`. The function has a pole at `s = 1`.
@@ -104,7 +118,8 @@ of small rational numbers, special trigonometric angles and selected exact
 values of special functions. They use the parsed expression, not a match
 against a nearby decimal result. This is not a general symbolic algebra
 system: inputs outside these rules retain the original numerical display.
-The numerical evaluator, nondecimal output and `--raw` output are unchanged.
+The symbolic hint does not replace numerical evaluation. Nondecimal and
+`--raw` output do not include symbolic hints.
 
 ## Math toolkit (fork)
 
@@ -132,7 +147,17 @@ Both quadratures accept 1 to 128 nodes and finite real interval endpoints.
 Inputs to both integrators are unitless. The contour integrator uses numerical
 differentiation of a smooth path.
 These are fixed-order quadratures, not adaptive methods with error bounds.
-Use the CLI's `--raw` option to print large exact results without display rounding.
+Rapid oscillation and features smaller than the node spacing can still be
+missed. On contours, additive offsets can be separated during numerical
+differentiation, but general path expressions may still lose movement that
+is below the working precision. Bare `x` inside `gaussquad` is the integration
+variable; bare `t` inside a contour path and bare `z` inside its integrand
+are local variables. Use an explicit function call if a function name
+coincides with one of these variables.
+
+Use the CLI's `--raw` option to print the underlying numeric result without
+pretty rounding. `--precision` selects the working number of bits without
+implicitly enabling raw output.
 
 ## Everyday toolkit (fork)
 
@@ -157,25 +182,33 @@ Type `help` inside the CLI for the full list of fork functions.
 
 Use nonempty, finite, real, unitless vectors for geometry and statistics.
 Matrix rank and solutions to nearly singular systems depend on numerical precision.
+For comparisons between approximate results, use an explicit tolerance, for
+example `abs(integrate(0, pi, sin(x), dx) - 2) < 10^(-8)`. The ordinary
+comparison operators no longer apply a hidden absolute tolerance.
+Nonlinear equation solving is numerical: it searches for one root from a
+starting point, not all mathematical solutions.
 
 # Contributing
 
 ## kalk and cli (Rust)
 
-After making changes to the kalk library (in `kalk/`), you can easily try them out by going to the root of the project directory, and doing `cargo run`. This will start kalker (cli), with the new changes. If you're using Windows, you will need to [follow the instructions here](https://docs.rs/gmp-mpfr-sys/1.2.3/gmp_mpfr_sys/index.html#building-on-windows), but also make sure to install `mingw-w64-x86_64-rust` in MSYS2.
+Run from the root:
 
-All Rust code is expected to be formatted with `rustfmt
+```sh
+cargo run --locked -p kalker
+cargo test --locked --workspace
+cargo test --locked -p kalk --no-default-features
+```
+
+Use `rustfmt` on Rust changes. When asserting approximate values, compare
+against an explicitly chosen tolerance.
 
 ## web (Svelte, TypeScript, Sass)
 
-Run:
-1. `npm install`  
-2. `npm run dev` - this will automatically re-compile the project when changes are made
+Follow the [source build instructions](web/README.md#build-this-fork-from-source)
+to build local WASM and the frontend from the same checkout.
 
 ## mobile (Android)
 
-Run:  
-1. `npm install`
-2. `npm run build`
-3. `npx cap sync`
-4. Build the project using Android Studio, or Gradle directly.
+Follow the [Android build instructions](mobile/README.md). The mobile build
+uses this checkout's web bundle rather than the upstream npm package.

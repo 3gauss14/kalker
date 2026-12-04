@@ -6,6 +6,7 @@ use crate::{
     errors::KalkError,
     float,
     kalk_value::{KalkFloat, KalkValue},
+    lexer::TokenKind,
     primitive,
 };
 
@@ -15,24 +16,60 @@ const DEFAULT_CONTOUR_ORDER: usize = 64;
 struct RealInterval {
     center: KalkFloat,
     half_width: KalkFloat,
+    // If binary64 cannot safely halve the interval, accumulate at a larger
+    // scale and round just once when returning the integral.
+    narrow: Option<(KalkFloat, KalkFloat)>,
 }
 
 impl RealInterval {
     fn new(context: &mut Context, a: &Expr, b: &Expr) -> Result<Self, KalkError> {
-        let a = real_scalar(eval_expr(context, a, None)?)? * 0.5f64;
-        let b = real_scalar(eval_expr(context, b, None)?)? * 0.5f64;
+        let a = real_scalar(eval_expr(context, a, None)?)?;
+        let b = real_scalar(eval_expr(context, b, None)?)?;
+        #[cfg(not(feature = "rug"))]
+        {
+            let width = b - a;
+            if width != 0.0 && width.abs() < f64::MIN_POSITIVE * 2.0 {
+                return Ok(Self {
+                    center: a,
+                    half_width: (width * Self::NARROW_SCALE) * 0.5,
+                    narrow: Some((a, width)),
+                });
+            }
+        }
+        let a = a * 0.5f64;
+        let b = b * 0.5f64;
         Ok(Self {
             center: a.clone() + b.clone(),
             half_width: b - a,
+            narrow: None,
         })
     }
 
+    const NARROW_SCALE: f64 = 4_294_967_296.0; // 2^32
+
     fn at(&self, x: f64) -> KalkValue {
-        KalkValue::Number(
-            self.center.clone() + self.half_width.clone() * x,
-            float!(0),
-            None,
-        )
+        let real = if let Some((a, width)) = &self.narrow {
+            a.clone() + width.clone() * (0.5 * (1.0 + x))
+        } else {
+            self.center.clone() + self.half_width.clone() * x
+        };
+        KalkValue::Number(real, float!(0), None)
+    }
+
+    fn result(&self, value: KalkValue) -> Result<KalkValue, KalkError> {
+        if self.narrow.is_some() {
+            value.mul_without_unit(&KalkValue::from(1.0 / Self::NARROW_SCALE))
+        } else {
+            Ok(value)
+        }
+    }
+
+    fn derivative_scale(&self) -> f64 {
+        if self.narrow.is_some() {
+            Self::NARROW_SCALE
+        } else {
+            1.0
+        }
     }
 }
 
@@ -70,9 +107,19 @@ fn sample(
     variable: &str,
     value: KalkValue,
 ) -> Result<KalkValue, KalkError> {
+    sample_with_mode(context, expression, variable, value, true)
+}
+
+fn sample_with_mode(
+    context: &mut Context,
+    expression: &Expr,
+    variable: &str,
+    value: KalkValue,
+    allow_named: bool,
+) -> Result<KalkValue, KalkError> {
     const NO_UNIT: Option<&String> = None;
     if let Expr::Var(identifier) = expression {
-        if context.symbol_table.contains_fn(&identifier.full_name) {
+        if allow_named && context.symbol_table.contains_fn(&identifier.full_name) {
             let call = Expr::FnCall(identifier.clone(), vec![Expr::Preevaluated(value)]);
             return finite_scalar(eval_expr(context, &call, NO_UNIT)?);
         }
@@ -195,13 +242,13 @@ pub(super) fn gaussquad(context: &mut Context, args: &[Expr]) -> Result<KalkValu
         return Ok(KalkValue::from(0));
     }
     let scale = KalkValue::Number(interval.half_width.clone(), float!(0), None);
-    weighted_sum(order, |x, weight| {
+    interval.result(weighted_sum(order, |x, weight| {
         weighted_product(
             sample(context, integrand, "x", interval.at(x))?,
             scale.clone(),
             weight,
         )
-    })
+    })?)
 }
 
 pub(super) fn contourint(context: &mut Context, args: &[Expr]) -> Result<KalkValue, KalkError> {
@@ -220,21 +267,59 @@ pub(super) fn contourint(context: &mut Context, args: &[Expr]) -> Result<KalkVal
         return Ok(KalkValue::from(0));
     }
 
-    // Differentiate the path after mapping [a,b] onto [-1,1]. The centered
-    // fourth-order stencil stays inside the parameter range, including for
-    // reversed limits and Gauss nodes close to an endpoint.
-    weighted_sum(order, |x, weight| {
-        let h = 1e-3f64.min((1.0 - x.abs()) * 0.25);
-        let mut point = |u| sample(context, path, "t", interval.at(u));
-        let z = point(x)?;
-        let near = point(x + h)?.sub_without_unit(&point(x - h)?)?;
-        let far = point(x + 2.0 * h)?.sub_without_unit(&point(x - 2.0 * h)?)?;
-        let derivative = near
-            .mul_without_unit(&KalkValue::from(8.0))?
-            .sub_without_unit(&far)?
-            .div_without_unit(&KalkValue::from(12.0 * h))?;
+    interval.result(weighted_sum(order, |x, weight| {
+        let z = sample(context, path, "t", interval.at(x))?;
+        let derivative = path_derivative(context, path, &interval, x, true)?;
         weighted_product(sample(context, integrand, "z", z)?, derivative, weight)
-    })
+    })?)
+}
+
+fn path_derivative(
+    context: &mut Context,
+    path: &Expr,
+    interval: &RealInterval,
+    x: f64,
+    allow_named: bool,
+) -> Result<KalkValue, KalkError> {
+    match path {
+        Expr::Group(inner) => return path_derivative(context, inner, interval, x, false),
+        Expr::Literal(_) | Expr::Preevaluated(_) => return Ok(KalkValue::from(0)),
+        Expr::Var(identifier) if identifier.full_name == quadrature_binding_name("t") => {
+            return Ok(KalkValue::Number(
+                interval.half_width.clone(),
+                float!(0),
+                None,
+            ));
+        }
+        // Differentiate additive terms separately: z is still sampled from
+        // the original expression, but the offset cannot erase increments
+        // in a smaller path term before their differences are formed.
+        Expr::Binary(left, op @ (TokenKind::Plus | TokenKind::Minus), right) => {
+            let left = path_derivative(context, left, interval, x, false)?;
+            let right = path_derivative(context, right, interval, x, false)?;
+            return if *op == TokenKind::Plus {
+                left.add_without_unit(&right)
+            } else {
+                left.sub_without_unit(&right)
+            };
+        }
+        _ => {}
+    }
+    // A fourth-order stencil over the normalized [-1,1] coordinate;
+    // no sample crosses the contour's parameter endpoints.
+    let h = 1e-3f64.min((1.0 - x.abs()) * 0.25);
+    let mut point = |u| sample_with_mode(context, path, "t", interval.at(u), allow_named);
+    let near = point(x + h)?.sub_without_unit(&point(x - h)?)?;
+    let far = point(x + 2.0 * h)?.sub_without_unit(&point(x - 2.0 * h)?)?;
+    let scale = interval.derivative_scale();
+    let fine = near.mul_without_unit(&KalkValue::from(scale / (2.0 * h)))?;
+    let coarse = far.mul_without_unit(&KalkValue::from(scale / (4.0 * h)))?;
+    // Richardson correction, without multiplying a large slope by 4/3.
+    let correction = fine
+        .clone()
+        .sub_without_unit(&coarse)?
+        .mul_without_unit(&KalkValue::from(1.0 / 3.0))?;
+    fine.add_without_unit(&correction)
 }
 #[cfg(test)]
 mod tests {

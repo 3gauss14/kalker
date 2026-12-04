@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "kalk"
-version = "3.2.2"
+version = "3.2.3"
 dependencies = [
  "gmp-mpfr-sys",
  "lazy_static",
@@ -176,16 +176,19 @@ dependencies = [
 
 [[package]]
 name = "kalker"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "ansi_term",
  "atty",
  "dirs",
  "kalk",
  "lazy_static",
+ "libc",
  "regex",
  "rustyline",
  "seahorse",
+ "unicode-width",
+ "winapi",
  "winres",
 ]
 

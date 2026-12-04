@@ -11,18 +11,14 @@ use crate::{
 
 pub(crate) struct Context<'a> {
     pub(crate) symbol_table: &'a mut SymbolTable,
-    quadrature_variables: Vec<&'static str>,
+    local_variables: Vec<(String, String)>,
     current_function_name: Option<String>,
     current_function_parameters: Option<Vec<String>>,
     equation_variable: Option<String>,
     in_integral: bool,
-    in_sum_prod: bool,
-    sum_variable_names: Option<Vec<String>>,
     in_unit_decl: bool,
     in_conditional: bool,
     in_equation: bool,
-    in_comprehension: bool,
-    comprehension_vars: Option<Vec<RangedVar>>,
 }
 
 pub(crate) fn analyse_stmt(
@@ -31,18 +27,14 @@ pub(crate) fn analyse_stmt(
 ) -> Result<Stmt, KalkError> {
     let mut context = Context {
         symbol_table,
-        quadrature_variables: Vec::new(),
+        local_variables: Vec::new(),
         current_function_name: None,
         current_function_parameters: None,
         equation_variable: None,
         in_integral: false,
-        in_sum_prod: false,
-        sum_variable_names: None,
         in_unit_decl: false,
         in_conditional: false,
         in_equation: false,
-        in_comprehension: false,
-        comprehension_vars: None,
     };
 
     Ok(match statement {
@@ -84,10 +76,6 @@ pub(crate) fn analyse_stmt(
 fn analyse_stmt_expr(context: &mut Context, value: Expr) -> Result<Stmt, KalkError> {
     Ok(
         if let Expr::Binary(left, TokenKind::Equals, right) = value {
-            if let Some((identifier, parameters)) = is_fn_decl(&left) {
-                return build_fn_decl_from_scratch(context, identifier, parameters, *right);
-            }
-
             match *left {
                 Expr::FnCall(identifier, arguments)
                     if !prelude::is_prelude_func(&identifier.full_name) =>
@@ -131,16 +119,36 @@ fn analyse_stmt_expr(context: &mut Context, value: Expr) -> Result<Stmt, KalkErr
                     fn_decl
                 }
                 Expr::Var(identifier) if !context.in_conditional => {
-                    if inverter::contains_var(context.symbol_table, &right, &identifier.full_name) {
-                        return Err(KalkError::VariableReferencesItself);
-                    }
-
                     if prelude::is_constant(&identifier.full_name) {
                         return Err(KalkError::UnableToOverrideConstant(identifier.pure_name));
                     }
-
-                    let result =
-                        Stmt::VarDecl(identifier, Box::new(analyse_expr(context, *right)?));
+                    // Resolve lexical bindings before checking for recursion: a
+                    // same-named loop/comprehension binder is not the declaration.
+                    // A not-yet-defined multiletter name would otherwise split
+                    // into implicit multiplication before the reference check.
+                    let new_name = !context.symbol_table.contains_var(&identifier.full_name);
+                    if new_name {
+                        context.symbol_table.insert(Stmt::VarDecl(
+                            identifier.clone(),
+                            Box::new(Expr::Literal(float!(0))),
+                        ));
+                    }
+                    let analysed = analyse_expr(context, *right);
+                    if new_name {
+                        context
+                            .symbol_table
+                            .get_and_remove_var(&identifier.full_name);
+                    }
+                    let analysed = analysed?;
+                    if inverter::contains_var(
+                        context.symbol_table,
+                        &analysed,
+                        &identifier.full_name,
+                    ) || crate::ast::references_variable(&analysed, &identifier.full_name)
+                    {
+                        return Err(KalkError::VariableReferencesItself);
+                    }
+                    let result = Stmt::VarDecl(identifier, Box::new(analysed));
                     context.symbol_table.insert(result.clone());
 
                     result
@@ -156,56 +164,37 @@ fn analyse_stmt_expr(context: &mut Context, value: Expr) -> Result<Stmt, KalkErr
     )
 }
 
-pub fn is_fn_decl(expr: &Expr) -> Option<(Identifier, Vec<String>)> {
-    if let Expr::Binary(left, TokenKind::Star, right) = expr {
-        let identifier = if let Expr::Var(identifier) = &**left {
-            identifier
-        } else {
-            return None;
-        };
-
-        let exprs = match &**right {
-            Expr::Vector(exprs) => exprs.iter().collect(),
-            Expr::Group(expr) => vec![&**expr],
-            _ => return None,
-        };
-
-        let mut parameters = Vec::new();
-        for expr in exprs {
-            if let Expr::Var(argument_identifier) = expr {
-                parameters.push(format!(
-                    "{}-{}",
-                    identifier.pure_name, argument_identifier.pure_name
-                ));
-            }
-        }
-
-        if !prelude::is_prelude_func(&identifier.full_name) {
-            return Some((identifier.clone(), parameters));
-        }
+pub fn is_fn_decl(expr: &Expr) -> Result<Option<(Identifier, Vec<String>)>, KalkError> {
+    let Expr::Binary(left, TokenKind::Star, right) = expr else {
+        return Ok(None);
+    };
+    let Expr::Var(identifier) = &**left else {
+        return Ok(None);
+    };
+    if identifier.prime_count != 0 || prelude::is_prelude_func(&identifier.full_name) {
+        return Ok(None);
     }
-
-    None
-}
-
-fn build_fn_decl_from_scratch(
-    context: &mut Context,
-    identifier: Identifier,
-    parameters: Vec<String>,
-    right: Expr,
-) -> Result<Stmt, KalkError> {
-    context.current_function_name = Some(identifier.pure_name.clone());
-    context.current_function_parameters = Some(parameters.clone());
-    let fn_decl = Stmt::FnDecl(
-        identifier,
-        parameters,
-        Box::new(analyse_expr(context, right)?),
-    );
-    context.symbol_table.insert(fn_decl.clone());
-    context.current_function_name = None;
-    context.current_function_parameters = None;
-
-    Ok(fn_decl)
+    let expressions: Vec<_> = match &**right {
+        Expr::Vector(expressions) => expressions.iter().collect(),
+        Expr::Group(expr) => vec![&**expr],
+        _ => return Ok(None),
+    };
+    let mut parameters = Vec::new();
+    for expression in expressions {
+        let Expr::Var(argument) = expression else {
+            return Err(KalkError::Expected(
+                "a variable for each function parameter".into(),
+            ));
+        };
+        let parameter = Identifier::parameter_from_name(&argument.full_name, &identifier.pure_name);
+        if argument.prime_count != 0 || parameters.contains(&parameter.full_name) {
+            return Err(KalkError::Expected(
+                "distinct, unprimed function parameters".into(),
+            ));
+        }
+        parameters.push(parameter.full_name);
+    }
+    Ok(Some((identifier.clone(), parameters)))
 }
 
 fn analyse_expr(context: &mut Context, expr: Expr) -> Result<Expr, KalkError> {
@@ -238,13 +227,15 @@ fn analyse_expr(context: &mut Context, expr: Expr) -> Result<Expr, KalkError> {
                 analysed_values.push(analyse_expr(context, value)?);
             }
 
-            if analysed_values.len() == 1 && matches!(analysed_values[0], Expr::Comprehension(_, _, _)) {
+            if analysed_values.len() == 1
+                && matches!(analysed_values[0], Expr::Comprehension(_, _, _))
+            {
                 analysed_values.pop().unwrap()
             } else if is_equation_or_binary_equation(&analysed_values) {
                 let mut equations = Vec::new();
                 let mut variables = Vec::new();
                 let mut seen_vars = std::collections::HashSet::new();
-                
+
                 for value in analysed_values {
                     match value {
                         Expr::Equation(left, right, _) => {
@@ -257,22 +248,22 @@ fn analyse_expr(context: &mut Context, expr: Expr) -> Result<Expr, KalkError> {
                             let left_analyzed = analyse_expr(context, *left)?;
                             let right_analyzed = analyse_expr(context, *right)?;
                             context.in_equation = false;
-                            
+
                             extract_equation_vars(&left_analyzed, &mut seen_vars, context);
                             extract_equation_vars(&right_analyzed, &mut seen_vars, context);
-                            
+
                             equations.push((Box::new(left_analyzed), Box::new(right_analyzed)));
                         }
                         _ => {}
                     }
                 }
-                
+
                 let mut sorted_vars: Vec<_> = seen_vars.into_iter().collect();
                 sorted_vars.sort();
                 for var_name in sorted_vars {
                     variables.push(Identifier::from_full_name(&var_name));
                 }
-                
+
                 Expr::EquationSystem(equations, variables)
             } else {
                 Expr::Vector(analysed_values)
@@ -308,13 +299,12 @@ fn analyse_expr(context: &mut Context, expr: Expr) -> Result<Expr, KalkError> {
 
 /// Check if all expressions in the slice are equations or binary equations
 fn is_equation_or_binary_equation(values: &[Expr]) -> bool {
-    values.iter().all(|v| {
-        match v {
+    values.iter().any(|v| matches!(v, Expr::Equation(_, _, _)))
+        && values.iter().all(|v| match v {
             Expr::Equation(_, _, _) => true,
             Expr::Binary(_, TokenKind::Equals, _) => true,
             _ => false,
-        }
-    })
+        })
 }
 
 /// Recursively extract variable names from an expression
@@ -365,6 +355,11 @@ fn analyse_binary(
     }
 
     let result = match (&left, &op, &right) {
+        (_, TokenKind::ToKeyword, _) => Ok(Expr::Binary(
+            Box::new(analyse_expr(context, left)?),
+            op,
+            Box::new(right),
+        )),
         (_, TokenKind::Equals, _) if !context.in_conditional => {
             // Equation
             context.in_equation = true;
@@ -398,10 +393,20 @@ fn analyse_binary(
             }
         }
         (_, TokenKind::Power, _) => match (left, right) {
-            (left, Expr::Var(identifier)) if &identifier.full_name == "T" => Ok(Expr::FnCall(
-                Identifier::from_full_name("transpose"),
-                vec![analyse_expr(context, left)?],
-            )),
+            (left, Expr::Var(identifier))
+                if identifier.full_name == "T"
+                    && local_binding(context, "T").is_none()
+                    && !context.symbol_table.contains_var("T")
+                    && !context
+                        .current_function_parameters
+                        .as_ref()
+                        .is_some_and(|params| params.iter().any(|param| param.ends_with("-T"))) =>
+            {
+                Ok(Expr::FnCall(
+                    Identifier::from_full_name("transpose"),
+                    vec![analyse_expr(context, left)?],
+                ))
+            }
             (Expr::Var(identifier), right) => {
                 let right = analyse_expr(context, right)?;
                 analyse_var(context, identifier, None, Some(right))
@@ -412,68 +417,7 @@ fn analyse_binary(
                 Box::new(analyse_expr(context, right)?),
             )),
         },
-        (_, TokenKind::Colon, _) => {
-            context.in_comprehension = true;
-            context.in_conditional = true;
-
-            let comprehension_vars_index =
-                if let Some(existing_comprehension_vars) = &context.comprehension_vars {
-                    existing_comprehension_vars.len()
-                } else {
-                    context.comprehension_vars = Some(Vec::new());
-                    0
-                };
-
-            let mut conditions = vec![right];
-            let mut has_comma = false;
-            while let Expr::Binary(_, TokenKind::Comma, _) = conditions.last().unwrap() {
-                has_comma = true;
-                if let Expr::Binary(left_condition, _, right_condition) = conditions.pop().unwrap()
-                {
-                    conditions.push(analyse_expr(context, *left_condition.to_owned())?);
-                    conditions.push(analyse_expr(context, *right_condition.to_owned())?);
-                }
-            }
-
-            if !has_comma {
-                let analysed_condition = analyse_expr(context, conditions.pop().unwrap())?;
-                conditions.push(analysed_condition);
-            }
-
-            context.in_comprehension = false;
-            context.in_conditional = false;
-            let left = analyse_expr(context, left)?;
-            let mut all_vars = context.comprehension_vars.take().unwrap();
-            let vars = all_vars.drain(comprehension_vars_index..).collect();
-            context.comprehension_vars = Some(all_vars);
-
-            Ok(Expr::Comprehension(Box::new(left), conditions, vars))
-        }
-        (
-            Expr::Var(_),
-            TokenKind::GreaterThan
-            | TokenKind::LessThan
-            | TokenKind::GreaterOrEquals
-            | TokenKind::LessOrEquals,
-            _,
-        ) => analyse_comparison_with_var(context, left, op, right),
-        (
-            _,
-            TokenKind::GreaterThan
-            | TokenKind::LessThan
-            | TokenKind::GreaterOrEquals
-            | TokenKind::LessOrEquals,
-            Expr::Var(_),
-        ) => {
-            let inv_op = match op {
-                TokenKind::GreaterThan => TokenKind::LessThan,
-                TokenKind::LessThan => TokenKind::GreaterThan,
-                TokenKind::GreaterOrEquals => TokenKind::LessOrEquals,
-                TokenKind::LessOrEquals => TokenKind::GreaterOrEquals,
-                _ => unreachable!(),
-            };
-            analyse_comparison_with_var(context, right, inv_op, left)
-        }
+        (_, TokenKind::Colon, _) => analyse_comprehension(context, left, right),
         _ => Ok(Expr::Binary(
             Box::new(analyse_expr(context, left)?),
             op,
@@ -486,67 +430,120 @@ fn analyse_binary(
     result
 }
 
-fn analyse_comparison_with_var(
-    context: &mut Context,
-    var: Expr,
-    op: TokenKind,
-    right: Expr,
-) -> Result<Expr, KalkError> {
-    let right = analyse_expr(context, right)?;
-
-    if context.comprehension_vars.is_none() {
-        return Ok(Expr::Binary(
-            Box::new(analyse_expr(context, var)?),
-            op,
-            Box::new(right),
-        ));
-    }
-
-    // Make sure any comprehension variables
-    // are added to context.comprehension_variables.
-    let analysed_var = analyse_expr(context, var)?;
-    let var_name = if let Expr::Var(identifier) = &analysed_var {
-        &identifier.pure_name
+fn flatten_comprehension_conditions(expr: Expr, clauses: &mut Vec<Expr>) {
+    if let Expr::Binary(left, TokenKind::Comma, right) = expr {
+        flatten_comprehension_conditions(*left, clauses);
+        flatten_comprehension_conditions(*right, clauses);
     } else {
-        unreachable!("Expected Expr::Var");
-    };
-
-    let vars = context.comprehension_vars.as_mut().unwrap();
-    for ranged_var in vars {
-        if &ranged_var.name == var_name {
-            match op {
-                TokenKind::GreaterThan => {
-                    ranged_var.min = Expr::Binary(
-                        Box::new(right),
-                        TokenKind::Plus,
-                        Box::new(Expr::Literal(float!(1f64))),
-                    );
-                }
-                TokenKind::LessThan => {
-                    ranged_var.max = right;
-                }
-                TokenKind::GreaterOrEquals => {
-                    ranged_var.min = right;
-                }
-                TokenKind::LessOrEquals => {
-                    ranged_var.max = Expr::Binary(
-                        Box::new(right),
-                        TokenKind::Plus,
-                        Box::new(Expr::Literal(float!(1f64))),
-                    );
-                }
-                _ => unreachable!(),
-            }
-
-            break;
-        }
+        clauses.push(expr);
     }
+}
 
-    Ok(Expr::Binary(
-        Box::new(Expr::Literal(float!(0f64))),
-        TokenKind::Equals,
-        Box::new(Expr::Literal(float!(0f64))),
-    ))
+fn collect_comprehension_bounds<'a>(
+    expr: &'a Expr,
+    bounds: &mut Vec<(&'a str, TokenKind, &'a Expr)>,
+) {
+    if let Expr::Group(expr) = expr {
+        collect_comprehension_bounds(expr, bounds);
+        return;
+    }
+    let Expr::Binary(left, operator, right) = expr else {
+        return;
+    };
+    if *operator == TokenKind::And {
+        collect_comprehension_bounds(left, bounds);
+        collect_comprehension_bounds(right, bounds);
+        return;
+    }
+    let reversed = match operator {
+        TokenKind::GreaterThan => TokenKind::LessThan,
+        TokenKind::LessThan => TokenKind::GreaterThan,
+        TokenKind::GreaterOrEquals => TokenKind::LessOrEquals,
+        TokenKind::LessOrEquals => TokenKind::GreaterOrEquals,
+        _ => return,
+    };
+    if let Expr::Var(identifier) = &**left {
+        bounds.push((&identifier.full_name, *operator, right));
+    }
+    if let Expr::Var(identifier) = &**right {
+        bounds.push((&identifier.full_name, reversed, left));
+    }
+}
+
+fn analyse_comprehension(
+    context: &mut Context,
+    body: Expr,
+    condition: Expr,
+) -> Result<Expr, KalkError> {
+    let mut clauses = Vec::new();
+    flatten_comprehension_conditions(condition, &mut clauses);
+    let mut vars = Vec::new();
+    let mut names = HashSet::new();
+    let previous_scope_size = context.local_variables.len();
+    let previous_conditional = context.in_conditional;
+    let previous_equation = context.in_equation;
+    context.in_conditional = true;
+    context.in_equation = false;
+    let result = (|| {
+        for clause in &clauses {
+            let mut bounds = Vec::new();
+            collect_comprehension_bounds(clause, &mut bounds);
+            for (name, lower_op, lower) in &bounds {
+                if names.contains(name)
+                    || !matches!(
+                        lower_op,
+                        TokenKind::GreaterThan | TokenKind::GreaterOrEquals
+                    )
+                {
+                    continue;
+                }
+                let Some((_, upper_op, upper)) = bounds.iter().find(|(upper_name, op, _)| {
+                    name == upper_name
+                        && matches!(op, TokenKind::LessThan | TokenKind::LessOrEquals)
+                }) else {
+                    continue;
+                };
+                let min = analyse_expr(context, (*lower).clone())?;
+                let max = analyse_expr(context, (*upper).clone())?;
+                let binding = format!("$comprehension.{}.{}", context.local_variables.len(), name);
+                context
+                    .local_variables
+                    .push(((*name).into(), binding.clone()));
+                names.insert(*name);
+                vars.push(RangedVar {
+                    name: binding,
+                    min,
+                    max,
+                    strict_min: *lower_op == TokenKind::GreaterThan,
+                    strict_max: *upper_op == TokenKind::LessThan,
+                });
+            }
+        }
+        if vars.is_empty() {
+            return Err(KalkError::InvalidComprehension(
+                "expected a finite lower and upper bound for at least one variable".into(),
+            ));
+        }
+        let conditions = clauses
+            .iter()
+            .map(|condition| analyse_expr(context, condition.clone()))
+            .collect::<Result<_, _>>()?;
+        context.in_conditional = previous_conditional;
+        let body = analyse_expr(context, body)?;
+        Ok(Expr::Comprehension(Box::new(body), conditions, vars))
+    })();
+    context.local_variables.truncate(previous_scope_size);
+    context.in_conditional = previous_conditional;
+    context.in_equation = previous_equation;
+    result
+}
+
+fn local_binding(context: &Context, name: &str) -> Option<Identifier> {
+    context
+        .local_variables
+        .iter()
+        .rev()
+        .find_map(|(source, binding)| (source == name).then(|| Identifier::from_full_name(binding)))
 }
 
 fn analyse_var(
@@ -561,15 +558,11 @@ fn analyse_var(
         None
     };
 
-    if context.quadrature_variables.contains(&identifier.full_name.as_str()) {
-        return with_adjacent(
-            build_var(context, &identifier.full_name),
-            adjacent_factor,
-            adjacent_exponent,
-        );
+    if let Some(binding) = local_binding(context, &identifier.full_name) {
+        return with_adjacent(Expr::Var(binding), adjacent_factor, adjacent_exponent);
     }
 
-    if context.symbol_table.contains_fn(&identifier.full_name) {
+    if adjacent_factor.is_some() && context.symbol_table.contains_fn(&identifier.full_name) {
         if let Some(Expr::Group(arg)) = adjacent_factor {
             return Ok(Expr::FnCall(identifier, vec![*arg]));
         }
@@ -581,15 +574,7 @@ fn analyse_var(
         return Ok(Expr::FnCall(identifier, vec![adjacent_factor.unwrap()]));
     }
 
-    let is_comprehension_var = if let Some(vars) = &context.comprehension_vars {
-        vars.iter().any(|x| x.name == identifier.pure_name)
-    } else {
-        false
-    };
-
-    if is_comprehension_var {
-        with_adjacent(Expr::Var(identifier), adjacent_factor, adjacent_exponent)
-    } else if context.symbol_table.contains_var(&identifier.pure_name)
+    if context.symbol_table.contains_var(&identifier.pure_name)
         || (identifier.pure_name.len() == 1 && !context.in_equation)
         || context.current_function_parameters.is_some()
             && context
@@ -597,7 +582,11 @@ fn analyse_var(
                 .as_ref()
                 .unwrap()
                 .iter()
-                .any(|param| param[2..] == identifier.pure_name)
+                .any(|param| {
+                    param
+                        .split_once('-')
+                        .is_some_and(|(_, name)| name == identifier.full_name)
+                })
     {
         with_adjacent(
             build_var(context, &identifier.full_name),
@@ -798,10 +787,8 @@ fn build_split_up_vars(
 }
 
 fn build_var(context: &mut Context, name: &str) -> Expr {
-    if context.quadrature_variables.contains(&name) {
-        return Expr::Var(Identifier::from_full_name(
-            &interpreter::quadrature_binding_name(name),
-        ));
+    if let Some(binding) = local_binding(context, name) {
+        return Expr::Var(binding);
     }
     if let (Some(function_name), Some(params)) = (
         context.current_function_name.as_ref(),
@@ -813,30 +800,10 @@ fn build_var(context: &mut Context, name: &str) -> Expr {
         }
     }
 
-    if context.in_sum_prod
-        && context
-            .sum_variable_names
-            .as_ref()
-            .unwrap()
-            .contains(&name.to_string())
-    {
-        return Expr::Var(Identifier::from_full_name(name));
-    }
-
     let var_exists = context.symbol_table.contains_var(name);
     let fn_exists = context.symbol_table.contains_fn(name);
     if context.in_equation && !var_exists && !fn_exists {
         context.equation_variable = Some(name.to_string());
-    }
-
-    if context.in_comprehension && !var_exists {
-        if let Some(vars) = context.comprehension_vars.as_mut() {
-            vars.push(RangedVar {
-                name: name.to_string(),
-                max: Expr::Literal(float!(0f64)),
-                min: Expr::Literal(float!(0f64)),
-            });
-        }
     }
 
     Expr::Var(Identifier::from_full_name(name))
@@ -862,9 +829,12 @@ fn analyse_fn(
                         analysed.push(argument);
                         continue;
                     }
-                    context.quadrature_variables.push(variable);
+                    context.local_variables.push((
+                        variable.into(),
+                        interpreter::quadrature_binding_name(variable),
+                    ));
                     let result = analyse_expr(context, argument);
-                    context.quadrature_variables.pop();
+                    context.local_variables.pop();
                     analysed.push(result?);
                 } else {
                     analysed.push(analyse_expr(context, argument)?);
@@ -877,54 +847,52 @@ fn analyse_fn(
     }
 
     let is_integral = identifier.pure_name == "integrate";
-    let prev_in_integral = context.in_integral;
-    if is_integral {
-        context.in_integral = true;
-    }
-
-    let prev_in_sum_prod = context.in_sum_prod;
-    let is_sum_prod = identifier.pure_name == "sum" || identifier.pure_name == "prod";
-    if is_sum_prod {
-        context.in_sum_prod = true;
-        if context.sum_variable_names.is_none() {
-            context.sum_variable_names = Some(Vec::new());
-        }
-    }
-
-    // Don't perform equation solving on special functions
+    let is_sum_prod = matches!(identifier.pure_name.as_str(), "sum" | "prod");
+    let previous_integral = context.in_integral;
+    let previous_equation = context.in_equation;
+    let previous_conditional = context.in_conditional;
+    context.in_integral |= is_integral;
     if is_integral || is_sum_prod {
         context.in_equation = false;
     }
-
-    let mut analysed_arguments = Vec::new();
-    for (i, argument) in arguments.iter().enumerate() {
-        if i == 0 && context.in_sum_prod {
-            context.in_conditional = true;
-            let vars = context.sum_variable_names.as_mut().unwrap();
-            if let Expr::Binary(left, TokenKind::Equals, _) = argument {
-                if let Expr::Var(var_identifier) = &**left {
-                    vars.push(var_identifier.pure_name.clone());
-                } else {
-                    vars.push(String::from("n"));
+    let result = (|| {
+        if is_sum_prod {
+            if let [Expr::Binary(var, TokenKind::Equals, start), end, body] = arguments.as_slice() {
+                if let Expr::Var(var) = &**var {
+                    let start = analyse_expr(context, *start.clone())?;
+                    let end = analyse_expr(context, end.clone())?;
+                    let binding =
+                        format!("$loop.{}.{}", context.local_variables.len(), var.full_name);
+                    context
+                        .local_variables
+                        .push((var.full_name.clone(), binding.clone()));
+                    let body = analyse_expr(context, body.clone());
+                    context.local_variables.pop();
+                    return Ok(Expr::FnCall(
+                        identifier,
+                        vec![
+                            Expr::Binary(
+                                Box::new(Expr::Var(Identifier::from_full_name(&binding))),
+                                TokenKind::Equals,
+                                Box::new(start),
+                            ),
+                            end,
+                            body?,
+                        ],
+                    ));
                 }
-            } else {
-                vars.push(String::from("n"));
             }
         }
-
-        analysed_arguments.push(analyse_expr(context, argument.to_owned())?);
-        context.in_conditional = false;
-    }
-
-    context.in_integral = prev_in_integral;
-
-    if is_sum_prod {
-        context.in_sum_prod = prev_in_sum_prod;
-        let vars = context.sum_variable_names.as_mut().unwrap();
-        vars.pop();
-    }
-
-    Ok(Expr::FnCall(identifier, analysed_arguments))
+        let analysed_arguments = arguments
+            .into_iter()
+            .map(|argument| analyse_expr(context, argument))
+            .collect::<Result<_, _>>()?;
+        Ok(Expr::FnCall(identifier, analysed_arguments))
+    })();
+    context.in_integral = previous_integral;
+    context.in_equation = previous_equation;
+    context.in_conditional = previous_conditional;
+    result
 }
 
 // #[cfg(test)]

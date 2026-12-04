@@ -16,6 +16,7 @@ pub enum TokenKind {
     ShiftLeft,
     ShiftRight,
     Power,
+    Transpose,
     Exclamation,
     Percent,
     Tick,
@@ -68,8 +69,7 @@ pub struct Lexer<'a> {
     chars: Peekable<Chars<'a>>,
     index: usize,
     other_radix: Option<u8>,
-    buffer: Option<char>,
-    has_backtracked: bool,
+    mixed_radixes: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -78,8 +78,7 @@ impl<'a> Lexer<'a> {
             chars: source.chars().peekable(),
             index: 0,
             other_radix: None,
-            buffer: None,
-            has_backtracked: false,
+            mixed_radixes: false,
         }
     }
 
@@ -87,17 +86,11 @@ impl<'a> Lexer<'a> {
         let mut tokens = Vec::new();
 
         loop {
-            let mut next = self.next();
-            if next.kind == TokenKind::Power && !next.value.is_empty() {
-                let value: String = next.value.drain(..).collect();
-                let span = next.span;
-                tokens.push(next);
-                tokens.push(build(TokenKind::Identifier, &value, span));
-            } else if TokenKind::Eof == next.kind {
-                tokens.push(next);
+            let next = self.next();
+            let done = next.kind == TokenKind::Eof;
+            tokens.push(next);
+            if done {
                 break;
-            } else {
-                tokens.push(next);
             }
         }
 
@@ -172,8 +165,7 @@ impl<'a> Lexer<'a> {
             '≠' => build(TokenKind::NotEquals, "", span),
             '≥' => build(TokenKind::GreaterOrEquals, "", span),
             '≤' => build(TokenKind::LessOrEquals, "", span),
-            // A bit hacky. When the result is handled, this token is turned into two tokens
-            'ᵀ' => build(TokenKind::Power, "T", span),
+            'ᵀ' => build(TokenKind::Transpose, "", span),
             // Some of the special symbols will be lexed here,
             // so that they don't merge with other symbols.
             'π' => build(TokenKind::Identifier, "pi", span),
@@ -232,100 +224,122 @@ impl<'a> Lexer<'a> {
     }
 
     fn next_number_literal(&mut self) -> Token {
-        let mut start = self.index;
-        let mut end = start;
+        let start = self.index;
         let mut value = String::new();
-        let mut leading_zero = self.peek().unwrap_or('\0') == '0';
-        let mut base = 10u8;
-        let mut is_e_notation = false;
-
-        while let Some(c) = self.peek() {
-            let c = c.clone();
-            // If at the second character and
-            // the first character is a zero,
-            // allow a letter
-            if end - start == 1 && leading_zero {
-                base = match c {
-                    'b' => 2,
-                    'o' => 8,
-                    'x' => 16,
-                    _ => 10,
-                };
-
-                // Don't include eg. 0x in the value
-                if base != 10 {
-                    start += 2;
-                    end += 1;
-                    self.advance();
-                    value.clear();
-                    leading_zero = false;
-                    continue;
-                }
-            }
-
-            if is_e_notation && c == 'E' {
-                break;
-            }
-
-            if end != start && c == 'E' {
-                is_e_notation = true;
-                end += 1;
-                value.push(c);
+        let mut prefix = None;
+        if self.peek() == Some('0') {
+            prefix = match self.chars.clone().nth(1) {
+                Some('b' | 'B') => Some(2),
+                Some('o' | 'O') => Some(8),
+                Some('x' | 'X') => Some(16),
+                _ => None,
+            };
+            if prefix.is_some() {
                 self.advance();
+                self.advance();
+            }
+        }
 
-                if let Some('-') = self.peek() {
-                    end += 1;
-                    value.push('-');
-                    self.advance();
-                } else if !self.peek().unwrap_or('\0').is_ascii_digit() {
-                    end -= 1;
-                    value.pop();
-                    self.backtrack();
+        // Digit-leading suffixed literals can have alphabetic digits, unlike
+        // unsuffixed decimals (where e.g. 2a stays implicit multiplication).
+        let explicit_base = if prefix.is_none() {
+            let mut tail = self.chars.clone();
+            let mut digits = String::new();
+            while tail
+                .peek()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '.')
+            {
+                digits.push(tail.next().unwrap());
+            }
+            let base = if tail.peek() == Some(&'_') {
+                tail.next();
+                tail.take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+                    .parse::<u8>()
+                    .ok()
+            } else {
+                crate::text_utils::parse_subscript(tail.take_while(is_subscript))
+            };
+            base.filter(|base| {
+                (11..=36).contains(base)
+                    && digits
+                        .chars()
+                        .all(|c| c == '.' || c.is_digit((*base).into()))
+            })
+        } else {
+            prefix
+        };
+
+        let mut scientific = false;
+        while let Some(c) = self.peek() {
+            if explicit_base.is_none()
+                && !scientific
+                && matches!(c, 'e' | 'E')
+                && !value.ends_with([' ', '\t'])
+                && !value.contains('_')
+                && value.chars().any(|c| c.is_ascii_digit())
+            {
+                let mut after = self.chars.clone().skip(1);
+                let next = after.next();
+                let digit = if matches!(next, Some('+' | '-')) {
+                    after.next()
+                } else {
+                    next
+                };
+                if !digit.is_some_and(|d| d.is_ascii_digit()) {
                     break;
                 }
-
-                continue;
-            }
-
-            if !c.is_digit(base as u32) && c != '.' && c != '_' && !c.is_whitespace()
-                || c == '\n'
-                || c == '\r'
+                scientific = true;
+                value.push(self.advance().unwrap());
+                if matches!(self.peek(), Some('+' | '-')) {
+                    value.push(self.advance().unwrap());
+                }
+            } else if c.is_ascii_digit()
+                || explicit_base.is_some_and(|base| c.is_digit(base.into()))
+                || c == '.'
+                || c == '_'
+                || c == ' '
+                || c == '\t'
             {
+                value.push(self.advance().unwrap());
+            } else {
                 break;
             }
-
-            end += 1;
-            value.push(c);
-            self.advance();
         }
 
-        // Subscript unicode symbols after the literal, eg. 11₂
-        let mut base_str = String::new();
-        while crate::text_utils::is_subscript(&self.peek().unwrap_or('\0')) {
-            base_str.push(self.peek().unwrap());
-            self.advance();
+        let mut subscript = String::new();
+        while self
+            .peek()
+            .is_some_and(|c| crate::text_utils::is_subscript(&c))
+        {
+            subscript.push(self.advance().unwrap());
         }
-
-        if !base_str.is_empty() {
-            base = crate::text_utils::subscript_to_normal(base_str.chars())
-                .parse::<u8>()
-                .unwrap_or(10);
-        }
-
-        if base != 10 {
-            value.push_str(&format!("_{}", base));
-            if let Some(other_radix) = self.other_radix {
-                // Don't bother keeping track of radixes
-                // if several different ones are used
-                if other_radix != base {
-                    self.other_radix = None;
-                }
+        let base = if !subscript.is_empty() {
+            value.push('_');
+            value.push_str(&crate::text_utils::subscript_to_normal(subscript.chars()));
+            let base = crate::text_utils::parse_subscript(subscript.chars());
+            if prefix.is_some() && prefix != base {
+                value.push_str(&format!("_{}", prefix.unwrap()));
+            }
+            base
+        } else if let Some(base) = prefix {
+            value.push_str(&format!("_{base}"));
+            Some(base)
+        } else {
+            value
+                .split_once('_')
+                .and_then(|(_, base)| base.trim().parse().ok())
+        };
+        if let Some(base) = base.filter(|base| *base != 10 && !self.mixed_radixes) {
+            if self.other_radix.is_some_and(|other| other != base) {
+                self.other_radix = None;
+                self.mixed_radixes = true;
             } else {
                 self.other_radix = Some(base);
             }
         }
 
-        build(TokenKind::Literal, &value, (start, end))
+        build(TokenKind::Literal, &value, (start, self.index))
     }
 
     fn next_identifier(&mut self) -> Token {
@@ -391,13 +405,13 @@ impl<'a> Lexer<'a> {
             "cos⁻¹" => String::from("acos"),
             "tan⁻¹" => String::from("atan"),
             "cot⁻¹" => String::from("acot"),
-            "cosec⁻¹" => String::from("acosec"),
+            "cosec⁻¹" | "csc⁻¹" => String::from("acsc"),
             "sec⁻¹" => String::from("asec"),
             "sinh⁻¹" => String::from("asinh"),
             "cosh⁻¹" => String::from("acosh"),
             "tanh⁻¹" => String::from("atanh"),
             "coth⁻¹" => String::from("acoth"),
-            "cosech⁻¹" => String::from("acosech"),
+            "cosech⁻¹" | "csch⁻¹" => String::from("acsch"),
             "sech⁻¹" => String::from("asech"),
             "∛" => String::from("cbrt"),
             "°" => String::from("deg"),
@@ -420,28 +434,12 @@ impl<'a> Lexer<'a> {
     }
 
     fn peek(&mut self) -> Option<char> {
-        if self.has_backtracked {
-            self.buffer
-        } else {
-            self.chars.peek().copied()
-        }
+        self.chars.peek().copied()
     }
 
     fn advance(&mut self) -> Option<char> {
         self.index += 1;
-        if self.has_backtracked {
-            self.has_backtracked = false;
-
-            return self.buffer;
-        }
-
-        self.buffer = self.peek();
         self.chars.next()
-    }
-
-    fn backtrack(&mut self) {
-        self.has_backtracked = true;
-        self.index -= 1;
     }
 }
 

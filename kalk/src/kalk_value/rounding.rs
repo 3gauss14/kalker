@@ -10,7 +10,7 @@ lazy_static! {
         let mut m = HashMap::new();
         m.insert(141592, (3, "π"));
         m.insert(869604, (9, "π²"));
-        m.insert(318909, (0, "1/π"));
+        m.insert(318309, (0, "1/π"));
         m.insert(636619, (0, "2/π"));
         m.insert(718281, (2, "e"));
         m.insert(389056, (7, "e²"));
@@ -343,14 +343,17 @@ pub(super) fn round(
 }
 
 pub(super) fn trim_zeroes(input: &str) -> String {
-    if input.contains('.') {
-        input
-            .trim_end_matches('0')
-            .trim_end_matches('.')
-            .to_string()
+    let boundary = input.find(['e', 'E', '@']).unwrap_or(input.len());
+    let (mantissa, exponent) = input.split_at(boundary);
+    let mut mantissa = if mantissa.contains('.') {
+        mantissa.trim_end_matches('0').trim_end_matches('.')
     } else {
-        input.into()
+        mantissa
+    };
+    if mantissa == "-0" {
+        mantissa = "0";
     }
+    format!("{mantissa}{exponent}")
 }
 
 #[cfg(test)]
@@ -431,7 +434,10 @@ mod tests {
         assert_eq!(equivalent_fraction(4f64 / 3f64).unwrap().value, "4/3");
         assert_eq!(equivalent_fraction(7f64 / 3f64).unwrap().value, "2 + 1/3");
         assert_eq!(equivalent_fraction(-1f64 / 12f64).unwrap().value, "-1/12");
-        assert_eq!(equivalent_fraction(-16f64 / -7f64).unwrap().value, "2 + 2/7");
+        assert_eq!(
+            equivalent_fraction(-16f64 / -7f64).unwrap().value,
+            "2 + 2/7"
+        );
         assert!(equivalent_fraction(0.123f64).is_none());
         assert!(equivalent_fraction(1f64).is_none());
         assert!(equivalent_fraction(0.01f64).is_none());

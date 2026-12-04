@@ -5,14 +5,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+use unicode_width::UnicodeWidthStr;
+
 mod scholars;
 mod signal;
 
-pub(super) fn run(input: &str) -> bool {
+pub(super) fn run(input: &str, bare_vagabnd: bool) -> bool {
     let result = match input.trim() {
-        "ramanujan" => writeln!(io::stdout().lock(), "{}", scholars::RAMANUJAN),
-        "euler" => writeln!(io::stdout().lock(), "{}", scholars::EULER),
-        "vagabnd" => draw(signal::frames()),
+        ":ramanujan" => writeln!(io::stdout().lock(), "{}", scholars::RAMANUJAN),
+        ":euler" => writeln!(io::stdout().lock(), "{}", scholars::EULER),
+        ":vagabnd" => draw(signal::frames()),
+        "vagabnd" if bare_vagabnd => draw(signal::frames()),
         _ => return false,
     };
     if let Err(error) = result {
@@ -25,30 +28,18 @@ pub(super) fn run(input: &str) -> bool {
 
 fn draw(frames: Vec<signal::Frame>) -> io::Result<()> {
     let mut out = io::stdout().lock();
-    let terminal_setting = |key| {
-        env::var(key)
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
+    let viewport = if atty::is(atty::Stream::Stdout) && env::var("TERM").as_deref() != Ok("dumb") {
+        terminal_dimensions()
+    } else {
+        None
     };
-    // If the terminal dimensions are unknown, assume a typical 80×24 viewport.
-    let cols = terminal_setting("COLUMNS").unwrap_or(80);
-    let rows = terminal_setting("LINES").unwrap_or(24);
-    let height = frames.first().map_or(0, |frame| frame.text.lines().count());
-    let fits = height + 1 < rows
-        && frames.iter().all(|frame| {
-            frame.text.lines().count() == height
-                && frame.text.lines().all(|line| line.chars().count() < cols)
-        });
-    let interactive =
-        atty::is(atty::Stream::Stdout) && env::var("TERM").as_deref() != Ok("dumb") && fits;
+    let fits = viewport.map_or(false, |size| fits_viewport(&frames, size));
+    let interactive = fits && atty::is(atty::Stream::Stdin);
     #[cfg(windows)]
     let interactive = interactive && ansi_term::enable_ansi_support().is_ok();
 
     if !interactive {
-        if let Some(frame) = frames.last() {
-            writeln!(out, "{}", frame.text.trim_end_matches('\n'))?;
-        }
-        return Ok(());
+        return draw_static(&mut out, &frames, viewport);
     }
 
     let colors = env::var_os("NO_COLOR").is_none();
@@ -56,6 +47,9 @@ fn draw(frames: Vec<signal::Frame>) -> io::Result<()> {
     let mut deadline = Instant::now();
     let mut previous_quiet = false;
     for frame in &frames {
+        if terminal_dimensions() != viewport {
+            return draw_static(&mut out, &frames, terminal_dimensions());
+        }
         let current: Vec<_> = frame.text.lines().map(str::trim_end).collect();
         let data = frame_patch(&previous, &current, colors, (previous_quiet, frame.quiet))?;
         if !data.is_empty() {
@@ -68,6 +62,76 @@ fn draw(frames: Vec<signal::Frame>) -> io::Result<()> {
         thread::sleep(deadline.saturating_duration_since(Instant::now()));
     }
     Ok(())
+}
+
+fn fits_viewport(frames: &[signal::Frame], (cols, rows): (usize, usize)) -> bool {
+    let height = frames.first().map_or(0, |frame| frame.text.lines().count());
+    height + 1 < rows
+        && frames.iter().all(|frame| {
+            frame.text.lines().count() == height
+                && frame
+                    .text
+                    .lines()
+                    .all(|line| line.trim_end().width() < cols)
+        })
+}
+
+fn draw_static(
+    out: &mut impl Write,
+    frames: &[signal::Frame],
+    viewport: Option<(usize, usize)>,
+) -> io::Result<()> {
+    if let Some(frame) = frames.last() {
+        let text = frame.text.trim_end_matches('\n');
+        if let Some((cols, _)) = viewport {
+            if text.lines().any(|line| line.trim_end().width() >= cols) {
+                let compact = "03:17 / VAGABND / CHANNEL CLOSED";
+                let width = cols.saturating_sub(1).max(1);
+                for line in compact.as_bytes().chunks(width) {
+                    out.write_all(line)?;
+                    writeln!(out)?;
+                }
+                return Ok(());
+            }
+        }
+        for line in text.lines() {
+            writeln!(out, "{}", line.trim_end())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn terminal_dimensions() -> Option<(usize, usize)> {
+    // TIOCGWINSZ writes a winsize to the provided address on success.
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    let status = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) };
+    (status == 0 && size.ws_col > 0 && size.ws_row > 0)
+        .then_some((usize::from(size.ws_col), usize::from(size.ws_row)))
+}
+
+#[cfg(windows)]
+fn terminal_dimensions() -> Option<(usize, usize)> {
+    use winapi::um::{
+        processenv::GetStdHandle,
+        winbase::STD_OUTPUT_HANDLE,
+        wincon::{GetConsoleScreenBufferInfo, CONSOLE_SCREEN_BUFFER_INFO},
+    };
+    let mut info: CONSOLE_SCREEN_BUFFER_INFO = unsafe { std::mem::zeroed() };
+    let status = unsafe { GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &mut info) };
+    if status == 0 {
+        return None;
+    }
+    let area = info.srWindow;
+    Some((
+        (i32::from(area.Right) - i32::from(area.Left) + 1) as usize,
+        (i32::from(area.Bottom) - i32::from(area.Top) + 1) as usize,
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn terminal_dimensions() -> Option<(usize, usize)> {
+    None
 }
 
 fn accent(line: &str, colors: bool) -> &'static str {
@@ -158,7 +222,20 @@ fn frame_patch(
 
 #[cfg(test)]
 mod tests {
-    use super::{frame_patch, run};
+    use super::{draw_static, fits_viewport, frame_patch, run, signal};
+
+    #[test]
+    fn narrow_terminal_gets_readable_static_text() {
+        let frames = signal::frames();
+        assert!(fits_viewport(&frames, (80, 24)));
+        assert!(!fits_viewport(&frames, (40, 24)));
+        assert!(!fits_viewport(&frames, (80, 8)));
+        let mut fallback = Vec::new();
+        draw_static(&mut fallback, &frames, Some((40, 24))).unwrap();
+        let fallback = String::from_utf8(fallback).unwrap();
+        assert!(fallback.contains("03:17 / VAGABND / CHANNEL CLOSED"));
+        assert!(!fallback.contains('\x1b'));
+    }
 
     #[test]
     fn initial_frame_allocates_rows_and_untouched_frames_do_not_repaint() {
@@ -202,7 +279,7 @@ mod tests {
         for suffix in [
             "signal", "train", "archive", "pixels", "rain", "receipt", "map", "replay",
         ] {
-            assert!(!run(&format!("vagabnd {}", suffix)));
+            assert!(!run(&format!("vagabnd {}", suffix), false));
         }
     }
 

@@ -1,34 +1,43 @@
-name: Rust
+name: Build and test
 
 on:
   push:
-    branches: [ master ]
   pull_request:
-    branches: [ master ]
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
+  native:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v2
-    - uses: Swatinem/rust-cache@v1.0.1
-    - name: Build
-      run: cargo build --verbose
-    - name: Run tests
-      run: cargo test --verbose
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked
+      - run: cargo test -p kalk --no-default-features --locked
 
-  build_wasm:
+  web:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@master
-      - uses: Swatinem/rust-cache@v1.0.1
-      - uses: actions-rs/toolchain@v1
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          profile: minimal
-          toolchain: stable
-          target: wasm32-unknown-unknown
-          default: true
-      - run: cd kalk; cargo build --target wasm32-unknown-unknown --no-default-features
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            web/package-lock.json
+            mobile/package-lock.json
+      - run: cargo install wasm-pack --version 0.13.1 --locked
+      - run: wasm-pack build kalk --target web -- --locked --no-default-features
+      - run: npm ci && npm test && npm run build && node tests/bundle-smoke.mjs
+        working-directory: web
+      - run: npm ci && npm test && npm run build:assets
+        working-directory: mobile

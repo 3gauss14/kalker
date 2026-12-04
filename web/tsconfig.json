@@ -3,6 +3,7 @@
 	"exclude": ["node_modules/*", "__sapper__/*", "public/*"],
 	"compilerOptions": {
 		"moduleResolution": "node",
+		"module": "esnext",
 		"target": "es2017",
 		"importsNotUsedAsValues": "remove",
 		"isolatedModules": true,

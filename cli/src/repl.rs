@@ -31,7 +31,7 @@ pub fn start(
     precision: u32,
     format: ScientificNotationFormat,
     no_leading_equal: bool,
-    raw: bool
+    raw: bool,
 ) {
     let mut editor = Editor::<RLHelper>::new();
     editor.set_helper(Some(RLHelper {
@@ -99,15 +99,19 @@ fn eval_repl(
     input: &str,
     precision: u32,
     no_leading_equal: bool,
-    raw: bool
+    raw: bool,
 ) {
-    if crate::easter_eggs::run(input) {
+    let input = input.trim();
+    let bare_vagabnd = input == "vagabnd" && !parser.has_variable("vagabnd");
+    if crate::easter_eggs::run(input, bare_vagabnd) {
         return;
     }
 
     if let Some(file_name) = input.strip_prefix("load ") {
         if let Some(file_path) = crate::get_input_file_by_name(file_name) {
-            crate::load_input_file(&file_path, precision, parser);
+            if let Err(error) = crate::load_input_file(&file_path, precision, parser) {
+                print_err(&error);
+            }
         } else {
             eprintln!("Unable to find '{}'", file_name);
         }
@@ -115,43 +119,47 @@ fn eval_repl(
         return;
     }
 
-    if let Some(base_str) = input.strip_prefix("base ") {
-        if !base_str.is_empty() && base_str.chars().next().unwrap().is_ascii_digit() {
-            if let Ok(base) = base_str.parse::<u8>() {
-                if base > 1 && base < 50 {
-                    repl.base = base;
-                    return;
-                }
+    let mut words = input.split_whitespace();
+    match (words.next(), words.next(), words.next()) {
+        (Some("base"), Some(base), None) => {
+            match base.parse::<u8>() {
+                Ok(base) if (2..50).contains(&base) => repl.base = base,
+                _ => print_err("Invalid number base. Expected an integer between 2 and 49."),
             }
-
-            eprintln!("Invalid number base");
-
             return;
         }
-    }
-
-    if input.starts_with("mode") {
-        let mut parts = input.split(' ');
-        let mode = match parts.nth(1) {
-            Some("normal") => ScientificNotationFormat::Normal,
-            Some("eng") => ScientificNotationFormat::Engineering,
-            _ => {
-                print_err("Invalid mode name. Available modes: normal, eng");
-
-                return;
-            },
-        };
-
-        repl.mode = mode;
-
-        return;
+        (Some("mode"), Some("normal"), None) => {
+            repl.mode = ScientificNotationFormat::Normal;
+            return;
+        }
+        (Some("mode"), Some("eng"), None) => {
+            repl.mode = ScientificNotationFormat::Engineering;
+            return;
+        }
+        (Some("mode"), _, _) => {
+            print_err("Invalid mode. Use `mode normal` or `mode eng`.");
+            return;
+        }
+        _ => {}
     }
 
     match input {
         "" => eprint!(""),
         "clear" => print!("\x1B[2J"),
         "help" => print_cli_help(),
-        _ => output::eval(parser, input, precision, repl.base, repl.mode, no_leading_equal, raw),
+        _ => {
+            if let Err(error) = output::eval(
+                parser,
+                input,
+                precision,
+                repl.base,
+                repl.mode,
+                no_leading_equal,
+                raw,
+            ) {
+                print_err(&error);
+            }
+        }
     }
 }
 
@@ -230,13 +238,13 @@ lazy_static! {
         m.insert("acos", "cos⁻¹()");
         m.insert("atan", "tan⁻¹()");
         m.insert("acot", "cot⁻¹()");
-        m.insert("acosec", "cosec⁻¹()");
+        m.insert("acsc", "csc⁻¹()");
         m.insert("asec", "sec⁻¹()");
         m.insert("asinh", "sinh⁻¹()");
         m.insert("acosh", "cosh⁻¹()");
         m.insert("atanh", "tanh⁻¹()");
         m.insert("acoth", "coth⁻¹()");
-        m.insert("acosech", "cosech⁻¹()");
+        m.insert("acsch", "csch⁻¹()");
         m.insert("asech", "sech⁻¹()");
         m.insert("cbrt", "∛");
         m

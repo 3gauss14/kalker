@@ -1,10 +1,14 @@
 <svelte:options tag="kalk-calculator" />
 
 <script lang="ts">
-    import { afterUpdate } from "svelte";
-    import type { Context } from "@paddim8/kalk";
-    import ConsoleLine from "./ConsoleLine.svelte";
-    import * as shadow from "shadow-selection-polyfill";
+    import { onDestroy, tick } from "svelte";
+    import "./ConsoleLine.svelte";
+    import { baseCommand, tokenize } from "./repl-input.mjs";
+    import { createEngineClient } from "./engine-client.mjs";
+
+    const engine = createEngineClient(
+        () => new Worker(new URL("./engine-worker.ts", import.meta.url), { type: "module" })
+    );
 
     // Props, HTML doesn't recognise them if they're not like this
     export let identifiercolor = "cornflowerblue";
@@ -17,9 +21,10 @@
     export let buttonpanel = false;
     export let numberrow = false;
 
-    type Kalk = typeof import("@paddim8/kalk");
-
-    let outputLines: [value: string, byUser: boolean][] = [];
+    type OutputLine = { text: string; kind: "input" | "result" | "error" | "help" };
+    let outputLines: OutputLine[] = [];
+    let history: string[] = [];
+    let draft = "";
     let buttonRowValues = [
         "+",
         "-",
@@ -40,87 +45,29 @@
     ];
     let numberRowValues = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
     let outputElement: HTMLElement;
-    let kalkContext: Context;
     let selectedLineOffset: number = 0;
-    let calculatorElement: HTMLElement;
     let inputElement: HTMLTextAreaElement;
-    let highlightedTextElement: HTMLElement;
-    let ignoreNextInput = false;
+    let inputText = "";
     let currentBase = 10;
-
-    enum HighlightType {
-        Output,
-        InputField,
-        History,
-    }
-
-    function setText(
-        text: string,
-        isFinalBeforeSubmit = false,
-        isComposing = false
-    ) {
-        const [highlighted, offset] = highlight(
-            text,
-            isFinalBeforeSubmit
-                ? HighlightType.History
-                : HighlightType.InputField
-        );
-        const prevCursorPos = inputElement.selectionStart;
-        setHtml(highlighted);
-        if (!isComposing) {
-            setCaret(prevCursorPos + offset);
-        }
-    }
-
-    function setHtml(html: string) {
-        highlightedTextElement.innerHTML = html;
-        inputElement.value = highlightedTextElement.innerText;
-
-        if (!html) {
-            highlightedTextElement.innerHTML = `<span class='placeholder'>${hinttext}</div>`;
-        }
-    }
-
-    function getHtml(): string {
-        return highlightedTextElement.innerHTML;
-    }
+    let busy = false;
+    let destroyed = false;
+    onDestroy(() => {
+        destroyed = true;
+        engine.dispose();
+    });
 
     function setCaret(pos: number) {
-        inputElement.selectionStart = pos;
-        inputElement.selectionEnd = inputElement.selectionStart;
-    }
-
-    function offsetCaret(offset: number) {
-        setCaret(inputElement.selectionStart + offset);
-    }
-
-    function calculate(
-        kalk: Kalk,
-        input: string
-    ): [result: string, success: boolean] {
-        try {
-            if (!kalkContext) kalkContext = new kalk.Context();
-            const result = kalkContext.evaluate(input.replaceAll(/\s+/g, " "));
-            if (result && !result.setRadix(currentBase)) {
-                return ["Invalid base", false];
-            }
-
-            return [result?.toPrettyString(), true];
-        } catch (err) {
-            return [err, false];
-        }
+        inputElement.setSelectionRange(pos, pos);
     }
 
     function hasUnevenAmountOfBrackets(
         input: string,
         openChar: string,
-        closedChar: string,
-        onlyCheckFirstLine = false
+        closedChar: string
     ): boolean {
         let openCount = 0;
         let closedCount = 0;
         for (const char of input) {
-            if (onlyCheckFirstLine && char == "\n") break;
             if (char == openChar) openCount++;
             if (char == closedChar) closedCount++;
         }
@@ -128,131 +75,74 @@
         return openCount > closedCount;
     }
 
-    function handleKeyDown(event: KeyboardEvent, kalk: Kalk) {
-        if (event.key == "Enter") {
-            if (
-                hasUnevenAmountOfBrackets(
-                    (event.target as HTMLTextAreaElement).value,
-                    "{",
-                    "}"
-                ) ||
-                hasUnevenAmountOfBrackets(
-                    (event.target as HTMLTextAreaElement).value,
-                    "[",
-                    "]"
-                )
-            ) {
-                return;
-            }
-
-            selectedLineOffset = 0;
-            const input = inputElement.value;
-            let output: string;
-
-            if (input == "") {
-                return;
-            }
-
-            if (input.trim() == "help") {
-                output = `<a style="color: ${linkcolor}"
-                             href="https://kalker.xyz/#usage"
-                             target="blank">Link to usage guide</a>`;
-            } else if (/base\s\d\d?/.test(input.trim())) {
-                const baseInput = Number(input.trim().slice(5));
-                if (baseInput <= 1 || baseInput >= 50) {
-                    output = `<span style="color: ${errorcolor}">Invalid base.</span>`;
-                } else {
-                    currentBase = baseInput;
-                }
-            } else if (input.trim() == "clear") {
-                outputLines = [];
-                setText("");
-                return;
-            } else {
-                let [result, success] = calculate(kalk, input);
-
-                output = success
-                    ? highlight(result, HighlightType.Output)[0]
-                    : `<span style="color: ${errorcolor}">${result}</span>`;
-            }
-
-            // Highlight
-            const target = event.target as HTMLInputElement;
-            setText(target.value, true);
-
-            outputLines = output
-                ? [...outputLines, [getHtml(), true], [output, false]]
-                : [...outputLines, [getHtml(), true]];
-
-            setText("");
-
-            let i = 0;
-            setInterval(() => {
-                if (i == 60) return;
-                outputElement.children[
-                    outputElement.children.length - 1
-                ].scrollIntoView();
-
-                calculatorElement.scrollIntoView(false);
-                i++;
-            }, 10);
+    async function handleKeyDown(event: KeyboardEvent) {
+        if (event.isComposing) return;
+        if (event.key === "Escape" && busy) {
+            event.preventDefault();
+            engine.cancel();
+            return;
         }
-    }
-
-    function handleKeyUp(event: KeyboardEvent) {
-        // on keyup, since pressing the arrow up key makes the cursor go to the start
-        // of the input field. This piece of code will put the cursor at the end,
-        // which therefore will need to be done afterwards, so that it doesn't just get moved back again.
-        if (event.key == "ArrowUp" || event.key == "ArrowDown") {
-            // Don't do anything if it's multi-line
-            if (inputElement.value.match(/\r|\r\n|\n/)) return;
-
-            const change = event.key == "ArrowUp" ? 1 : -1;
-            selectedLineOffset += change;
-
-            if (selectedLineOffset < 0) {
-                setText("");
-                selectedLineOffset = 0;
-                return;
-            }
-
-            const index = outputLines.length - selectedLineOffset - 1;
-            let line = outputLines[index];
-
-            // If it was just a response, get the one above that instead
-            while (line && !line[1]) {
-                line = outputLines[index - change];
-                selectedLineOffset += change;
-            }
-
-            if (line) {
-                setHtml(line[0]);
-            }
-
-            if (selectedLineOffset >= outputLines.length) {
-                selectedLineOffset = outputLines.length - 1;
-            }
+        if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+            if (inputText.includes("\n") || history.length === 0) return;
+            event.preventDefault();
+            if (selectedLineOffset === 0) draft = inputText;
+            const change = event.key === "ArrowUp" ? 1 : -1;
+            selectedLineOffset = Math.min(history.length, Math.max(0, selectedLineOffset + change));
+            inputText = selectedLineOffset ? history[history.length - selectedLineOffset] : draft;
+            await tick();
+            setCaret(inputText.length);
+            return;
         }
-    }
-
-    function handleInput(e: Event) {
-        if (ignoreNextInput) {
-            ignoreNextInput = false;
+        if (event.key !== "Enter" || event.shiftKey) return;
+        if (busy) {
+            event.preventDefault();
             return;
         }
 
-        const event = e as InputEvent;
-        const target = event.target as HTMLInputElement;
-        setText(
-            target.value == "\n" ? "" : target.value,
-            undefined,
-            event.isComposing
-        );
+        if ([["{", "}"], ["[", "]"], ["(", ")"]].some(([open, close]) =>
+            hasUnevenAmountOfBrackets(inputText, open, close)
+        )) return;
 
-        if (event.data == "(") {
-            insertText(")");
-            offsetCaret(-1);
+        event.preventDefault();
+        const input = inputText;
+        const command = input.trim();
+        if (!command) return;
+
+        history = [...history, input];
+        selectedLineOffset = 0;
+        draft = "";
+        inputText = "";
+
+        if (command === "clear") {
+            outputLines = [];
+            return;
         }
+
+        const submitted: OutputLine = { text: input, kind: "input" };
+        outputLines = [...outputLines, submitted];
+        let output: OutputLine | undefined;
+        const radix = baseCommand(input);
+        if (command === "help") {
+            output = { text: "Link to usage guide", kind: "help" };
+        } else if (radix === null) {
+            output = { text: "Invalid base. Use an integer between 2 and 49.", kind: "error" };
+        } else if (radix !== undefined) {
+            currentBase = radix;
+        } else {
+            busy = true;
+            try {
+                const text: string | undefined = await engine.evaluate(input, currentBase);
+                if (text !== undefined) output = { text, kind: "result" };
+            } catch (error) {
+                output = { text: error instanceof Error ? error.message : String(error), kind: "error" };
+            } finally {
+                busy = false;
+            }
+        }
+        if (destroyed) return;
+        if (output) outputLines = [...outputLines, output];
+        await tick();
+        if (outputElement) outputElement.scrollTop = outputElement.scrollHeight;
     }
 
     function handleButtonClick(event: Event) {
@@ -261,7 +151,8 @@
         insertText(target.textContent);
     }
 
-    function handleArrowClick(event: Event, left: boolean) {
+    function handleArrowClick(left: boolean) {
+        if (!inputElement) return;
         const length = inputElement.value.length;
         const selection = inputElement.selectionEnd + (left ? -1 : 1);
         setCaret(Math.min(Math.max(selection, 0), length));
@@ -269,6 +160,7 @@
     }
 
     function insertText(input: string) {
+        if (!inputElement) return;
         let offset = 0;
         if (input == "(") {
             input += ")";
@@ -291,16 +183,14 @@
             input = ", ";
         }
 
-        ignoreNextInput = true;
         inputElement.setRangeText(
             input,
             inputElement.selectionStart,
             inputElement.selectionEnd,
             "end"
         );
-        setText(inputElement.value);
-        ignoreNextInput = false;
-        offsetCaret(offset);
+        inputText = inputElement.value;
+        setCaret(inputElement.selectionStart + offset);
         inputElement.focus({ preventScroll: true });
     }
 
@@ -308,358 +198,67 @@
         if (autofocus) element.focus();
     }
 
-    function highlight(
-        input: string,
-        highlightType: HighlightType
-    ): [string, number] {
-        if (!input) return ["", 0];
-        let result = input;
-        let offset = 0;
-        result = result.replace(
-            /(?<power>\^[0-9T])|(?<brackets>\[\[)|(?<radix>0[box][a-zA-Z0-9]+)|(?<comparison>(!=|[<>]=?))|(?<html>[<>&]|(\n\s*\}?|\s+))|(?<op>([+\-/*%^!≈×÷⋅∧∨¬ᵀ]|if|otherwise|and|or|mod|true|false|not)|(?<identifier>[^!-@\s_|^⌊⌋⌈⌉≈\[\]\{\}⟦⟧≠≥≤⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎×÷⋅∧∨ᵀ]+(_\d+)?)\(?)/g,
-            (
-                substring,
-                power,
-                brackets,
-                _radix,
-                _2,
-                comparison,
-                _3,
-                html,
-                _4,
-                op,
-                identifier
-            ) => {
-                if (power) {
-                    if (substring == "^T") {
-                        substring = "ᵀ";
-                    }
-                }
-
-                if (brackets) {
-                    if (substring == "[[") {
-                        offset -= 1;
-
-                        return "⟦⟧";
-                    }
-                }
-
-                if (comparison) {
-                    if (substring == "<=") return "≤";
-                    if (substring == ">=") return "≥";
-                    if (substring == "!=") return "≠";
-                    if (substring == "<") return "&lt;";
-                    if (substring == ">") return "&gt;";
-                }
-
-                if (html) {
-                    if (substring == "&") return "&amp;";
-                    if (substring.startsWith("\n")) {
-                        if (substring.endsWith("}")) {
-                            return "<br />}";
-                        } else if (substring.endsWith("]")) {
-                            return "<br />]";
-                        } else {
-                            let spaceCount = 2;
-                            const unclosedBracketInFirstLine =
-                                hasUnevenAmountOfBrackets(
-                                    input,
-                                    "[",
-                                    "]",
-                                    true
-                                );
-                            if (unclosedBracketInFirstLine) {
-                                let bracketIndex = input.indexOf("[");
-                                spaceCount =
-                                    bracketIndex == -1
-                                        ? spaceCount
-                                        : bracketIndex + 1;
-                            }
-
-                            if (!substring.match(/\n\s/)) offset += spaceCount;
-                            if (highlightType == HighlightType.Output) {
-                                return "<br />";
-                            } else if (
-                                highlightType == HighlightType.InputField
-                            ) {
-                                return "<br />" + "&nbsp;".repeat(spaceCount);
-                            } else if (highlightType == HighlightType.History) {
-                                // Account for ">> "
-                                return (
-                                    "<br />" + "&nbsp;".repeat(spaceCount + 3)
-                                );
-                            }
-                        }
-                    }
-                    if (substring.match(/\s+/)) {
-                        return "&nbsp;".repeat(substring.length);
-                    }
-                }
-
-                if (op && highlightType != HighlightType.Output) {
-                    if (substring == "*") substring = "⋅";
-                    if (substring == "/") substring = "÷";
-                    if (substring == "and") substring = "∧";
-                    if (substring == "or") substring = "∨";
-                    if (substring == "not") substring = "¬";
-                }
-
-                if (identifier) {
-                    let substringWithoutParen = substring.endsWith("(")
-                        ? substring.slice(0, -1)
-                        : substring;
-                    let newSubstring: string = substringWithoutParen;
-                    let addParen = false;
-                    switch (substringWithoutParen) {
-                        case "sqrt": {
-                            newSubstring = "√";
-                            break;
-                        }
-                        case "sum": {
-                            newSubstring = "∑";
-                            addParen = true;
-                            break;
-                        }
-                        case "prod": {
-                            newSubstring = "∏";
-                            addParen = true;
-                            break;
-                        }
-                        case "integral": {
-                            newSubstring = "∫";
-                            addParen = true;
-                            break;
-                        }
-                        case "integrate": {
-                            newSubstring = "∫";
-                            addParen = true;
-                            break;
-                        }
-                        case "pi": {
-                            newSubstring = "π";
-                            break;
-                        }
-                        case "phi": {
-                            newSubstring = "ϕ";
-                            break;
-                        }
-                        case "gamma": {
-                            newSubstring = "Γ";
-                            break;
-                        }
-                        case "floor": {
-                            newSubstring = "⌊⌋";
-                            break;
-                        }
-                        case "ceil": {
-                            newSubstring = "⌈⌉";
-                            break;
-                        }
-                        case "asin": {
-                            newSubstring = "sin⁻¹";
-                            addParen = true;
-                            break;
-                        }
-                        case "acos": {
-                            newSubstring = "cos⁻¹";
-                            addParen = true;
-                            break;
-                        }
-                        case "atan": {
-                            newSubstring = "tan⁻¹";
-                            addParen = true;
-                            break;
-                        }
-                        case "acot": {
-                            newSubstring = "cot⁻¹";
-                            addParen = true;
-                            break;
-                        }
-                        case "acosec": {
-                            newSubstring = "cosec⁻¹";
-                            addParen = true;
-                            break;
-                        }
-                        case "asec": {
-                            newSubstring = "sec⁻¹";
-                            addParen = true;
-                            break;
-                        }
-                        case "asinh": {
-                            newSubstring = "sinh⁻¹";
-                            addParen = true;
-                            break;
-                        }
-                        case "acosh": {
-                            newSubstring = "cosh⁻¹";
-                            addParen = true;
-                            break;
-                        }
-                        case "acoth": {
-                            newSubstring = "coth⁻¹";
-                            addParen = true;
-                            break;
-                        }
-                        case "acosech": {
-                            newSubstring = "cosech⁻¹";
-                            addParen = true;
-                            break;
-                        }
-                        case "asech": {
-                            newSubstring = "sech⁻¹";
-                            addParen = true;
-                            break;
-                        }
-                        case "cbrt": {
-                            newSubstring = "∛";
-                            break;
-                        }
-                    }
-
-                    let underscoreIndex = newSubstring.lastIndexOf("_");
-                    if (underscoreIndex != -1) {
-                        let subscript = "";
-                        for (
-                            let i = underscoreIndex + 1;
-                            i < newSubstring.length;
-                            i++
-                        ) {
-                            subscript += digitToSubscript(newSubstring[i]);
-                        }
-
-                        newSubstring =
-                            newSubstring.slice(0, underscoreIndex) + subscript;
-                    }
-
-                    offset -= substring.length - newSubstring.length;
-                    let parenthesis = "";
-                    if (substring.endsWith("(")) {
-                        parenthesis = "(";
-                        offset += 1;
-                    } else if (addParen) {
-                        parenthesis = "()";
-                        offset += 1;
-                    }
-
-                    return `<span style="color: ${identifiercolor}">${newSubstring}</span>${parenthesis}`;
-                }
-
-                if (op) {
-                    return `<span style="color: ${operatorcolor}">${substring}</span>`;
-                }
-
-                return substring;
-            }
-        );
-
-        result = result.replace(/([_₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎]\d+)/g, (substring) => {
-            let newSubstring = substring
-                .replace("_", "")
-                .replace(/\d/, digitToSubscript);
-            offset -= substring.length - newSubstring.length;
-
-            return newSubstring;
-        });
-
-        return [result, offset];
-    }
-
-    function digitToSubscript(input: string): string {
-        switch (input) {
-            case "0":
-                return "₀";
-            case "1":
-                return "₁";
-            case "2":
-                return "₂";
-            case "3":
-                return "₃";
-            case "4":
-                return "₄";
-            case "5":
-                return "₅";
-            case "6":
-                return "₆";
-            case "7":
-                return "₇";
-            case "8":
-                return "₈";
-            case "9":
-                return "₉";
-            case "+":
-                return "₊";
-            case "-":
-                return "₋";
-            case "=":
-                return "₌";
-            case "(":
-                return "₍";
-            case ")":
-                return "₎";
-        }
-
-        return input;
-    }
 </script>
 
-<div class="calculator" bind:this={calculatorElement}>
+<div class="calculator">
     <section class="output" bind:this={outputElement}>
         <slot />
         {#each outputLines as line}
-            <console-line byuser={line[1]}>
-                {#if line[1]}
-                    <span style="color: {promptcolor}">&gt;&gt;</span>
+            <console-line byuser={line.kind === "input"}>
+                {#if line.kind === "input"}
+                    <span style="color: {promptcolor}">&gt;&gt; </span>
                 {/if}
-                <span class="value">
-                    {@html line[0]}
-                </span>
+                {#if line.kind === "help"}
+                    <a style="color: {linkcolor}" href="https://kalker.xyz/#usage"
+                       target="_blank" rel="noopener noreferrer">{line.text}</a>
+                {:else if line.kind === "error"}
+                    <span class="value" style="color: {errorcolor}">{line.text}</span>
+                {:else}
+                    <span class="value">{#each tokenize(line.text) as token}<span
+                        style="color: {token.kind === 'identifier' ? identifiercolor : token.kind === 'operator' ? operatorcolor : 'inherit'}">{token.text}</span>{/each}</span>
+                {/if}
             </console-line>
         {/each}
     </section>
     <section class="input-area">
         <span class="prompt" style="color: {promptcolor}">&gt;&gt;&nbsp;</span>
-        {#await import("@paddim8/kalk")}
-            <span>Loading...</span>
-        {:then kalk}
-            <div class="input-field-wrapper">
-                <div
-                    class="highlighted-text"
-                    aria-hidden
-                    bind:this={highlightedTextElement}
-                >
-                    <span class="placeholder">{hinttext}</span>
-                </div>
-                <textarea
-                    class="input"
-                    placeholder={hinttext}
-                    autocomplete="off"
-                    autocorrect="off"
-                    autocapitalize="off"
-                    spellcheck="false"
-                    use:handleLoad
-                    bind:this={inputElement}
-                    on:keydown={(event) => handleKeyDown(event, kalk)}
-                    on:keyup={handleKeyUp}
-                    on:input={handleInput}
-                    role="textbox"
-                />
+        <div class="input-field-wrapper">
+            <div class="highlighted-text" aria-hidden="true">
+                {#if !inputText}<span class="placeholder">{hinttext}</span>{:else}{#each tokenize(inputText) as token}<span
+                    style="color: {token.kind === 'identifier' ? identifiercolor : token.kind === 'operator' ? operatorcolor : 'inherit'}">{token.text}</span>{/each}{inputText.endsWith("\n") ? "\u200b" : ""}{/if}
             </div>
-        {:catch error}
-            <span style="color: {errorcolor}">{error}</span>
-        {/await}
+            <textarea
+                class="input"
+                placeholder={hinttext}
+                aria-label="Calculator input"
+                autocomplete="off"
+                autocorrect="off"
+                autocapitalize="off"
+                spellcheck="false"
+                use:handleLoad
+                bind:this={inputElement}
+                bind:value={inputText}
+                on:keydown={handleKeyDown}
+            />
+        </div>
     </section>
+    {#if busy}
+        <div class="calculation-status" role="status">
+            Calculating… <button on:click={() => engine.cancel()}>Cancel</button>
+        </div>
+    {/if}
     {#if buttonpanel}
         <section class="button-panel">
             <button
                 class="arrow left"
-                on:click={(e) => handleArrowClick(e, true)}>←</button
+                on:click={() => handleArrowClick(true)}>←</button
             >
             {#each buttonRowValues as value}
                 <button on:click={handleButtonClick}>{value}</button>
             {/each}
             <button
                 class="arrow right"
-                on:click={(e) => handleArrowClick(e, false)}>→</button
+                on:click={() => handleArrowClick(false)}>→</button
             >
             {#if numberrow}
                 {#each numberRowValues as value}
@@ -719,6 +318,11 @@
             width: 100%;
         }
 
+        .value, .highlighted-text {
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+        }
+
         .highlighted-text {
             display: inline-block;
             width: 100%;
@@ -736,6 +340,8 @@
             height: 100%;
             width: 100%;
             border: 0;
+            box-sizing: border-box;
+            padding: 0;
             font-size: inherit;
             font-family: inherit;
 
@@ -752,6 +358,10 @@
             &:focus {
                 outline: none;
             }
+        }
+
+        .calculation-status {
+            padding: 0 10px 10px;
         }
 
         .button-panel {
