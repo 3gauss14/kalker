@@ -86,6 +86,26 @@ for `Re(s) >= -4` and `|Im(s)| <= 128`; negative even integers are
 handled exactly. The complex approximation does not target arbitrary precision.
 
 
+## Exact result display (fork)
+
+The default decimal display shows an exact form alongside the numerical
+value when the input expression can be simplified by an exact rule. Examples:
+
+```text
+zeta(2)          = π²/6 ≈ 1.6449340668
+2*zeta(2)        = π²/3 ≈ 3.2898681337
+1/3+1/7          = 10/21 ≈ 0.4761904762
+sqrt(8)+sqrt(2)  = 3√2 ≈ 4.2426406871
+sin(pi/3)        = √3/2 ≈ 0.8660254038
+```
+
+Rules cover bounded rational arithmetic, powers of π and e, square roots
+of small rational numbers, special trigonometric angles and selected exact
+values of special functions. They use the parsed expression, not a match
+against a nearby decimal result. This is not a general symbolic algebra
+system: inputs outside these rules retain the original numerical display.
+The numerical evaluator, nondecimal output and `--raw` output are unchanged.
+
 ## Math toolkit (fork)
 
 The extended toolkit adds the following functions. Unless stated otherwise,

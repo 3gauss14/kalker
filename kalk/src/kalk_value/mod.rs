@@ -332,6 +332,18 @@ impl KalkValue {
     }
 
     pub fn to_string_pretty_radix(&self, radix: u8, format: ScientificNotationFormat) -> String {
+        self.pretty_radix(radix, format, true)
+    }
+
+    pub(crate) fn to_string_pretty_radix_numeric(
+        &self,
+        radix: u8,
+        format: ScientificNotationFormat,
+    ) -> String {
+        self.pretty_radix(radix, format, false)
+    }
+
+    fn pretty_radix(&self, radix: u8, format: ScientificNotationFormat, include_estimate: bool) -> String {
         let (real, imaginary, unit) = match self {
             KalkValue::Number(real, imaginary, unit) => (real, imaginary, unit),
             _ => return self.to_string(),
@@ -413,6 +425,10 @@ impl KalkValue {
 
         if let Some(unit) = unit {
             output.push_str(&format!(" {}", unit));
+        }
+
+        if !include_estimate {
+            return output;
         }
 
         let new_value = KalkValue::Number(new_real, new_imaginary, unit.clone());

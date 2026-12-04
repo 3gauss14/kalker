@@ -109,6 +109,16 @@ pub fn eval(
     #[cfg(feature = "rug")] precision: u32,
 ) -> Result<Option<CalculationResult>, KalkError> {
     let statements = parse(context, input)?;
+    let symbolic = if let Some(Stmt::Expr(expr)) = statements.last() {
+        crate::symbolic::exact_form(
+            expr,
+            context.symbol_table.get_mut(),
+            &context.angle_unit,
+            &context.tokens,
+        )
+    } else {
+        None
+    };
 
     let symbol_table = context.symbol_table.get_mut();
     let mut interpreter = interpreter::Context::new(
@@ -128,6 +138,9 @@ pub fn eval(
         if !num.set_radix(context.other_radix.unwrap_or(10)) {
             Err(KalkError::InvalidBase)
         } else {
+            if let Some((form, expected)) = symbolic {
+                num.set_exact_form(form, expected);
+            }
             Ok(Some(num))
         }
     } else {

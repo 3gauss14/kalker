@@ -7,6 +7,7 @@ pub struct CalculationResult {
     value: KalkValue,
     radix: u8,
     is_approximation: bool,
+    exact_form: Option<String>,
     equation_variable: Option<String>,
     equation_variables: Vec<String>,
 }
@@ -28,10 +29,26 @@ pub struct CalculationResult {
                 value,
                 radix,
                 is_approximation,
+                exact_form: None,
                 equation_variable,
                 equation_variables,
             }
         }
+
+    pub(crate) fn set_exact_form(&mut self, form: String, expected: f64) {
+        let evaluated = self.value.to_f64();
+        // Keep the symbolic hint only when the numerical evaluation agrees.
+        if self.equation_variable.is_none()
+            && self.equation_variables.is_empty()
+            && matches!(&self.value, KalkValue::Number(_, _, None))
+            && !self.value.has_imaginary()
+            && evaluated.is_finite()
+            && expected.is_finite()
+            && (evaluated - expected).abs() <= 1e-9 * expected.abs().max(1.0)
+        {
+            self.exact_form = Some(form);
+        }
+    }
 
     #[allow(dead_code)]
     pub(crate) fn get_value(self) -> KalkValue {
@@ -50,6 +67,22 @@ pub struct CalculationResult {
 
     #[wasm_bindgen(js_name = toPrettyStringWithFormat)]
     pub fn to_string_pretty_format(&self, format: ScientificNotationFormat) -> String {
+        if self.radix == 10 {
+            if let Some(exact) = &self.exact_form {
+                let mut numeric = self.value.to_string_pretty_radix_numeric(10, format);
+                if numeric == "0" && self.value.to_f64() != 0.0 && exact != "0" {
+                    numeric = self.value
+                        .to_scientific_notation(ComplexNumberType::Real)
+                        .to_string_format(format);
+                }
+                return if exact == &numeric {
+                    format!("= {}", exact)
+                } else {
+                    format!("= {} ≈ {}", exact, numeric)
+                };
+            }
+        }
+
         let value = if self.radix == 10 {
             self.value.to_string_pretty_radix(10, format)
         } else {
@@ -135,5 +168,56 @@ pub struct CalculationResult {
 impl std::fmt::Display for CalculationResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.value)
+    }
+}
+
+#[cfg(test)]
+mod symbolic_output_tests {
+    use crate::parser::{self, Context};
+
+    fn result(input: &str, angle_unit: &str) -> super::CalculationResult {
+        let mut context = Context::new().set_angle_unit(angle_unit);
+        #[cfg(feature = "rug")]
+        let result = parser::eval(&mut context, input, 128);
+        #[cfg(not(feature = "rug"))]
+        let result = parser::eval(&mut context, input);
+        result.unwrap().unwrap()
+    }
+
+    #[test]
+    fn exact_symbolic_forms_use_expression_structure() {
+        for (expr, label) in [
+            ("zeta(2)", "π²/6"),
+            ("zeta(4)", "π⁴/90"),
+            ("2*zeta(2)", "π²/3"),
+            ("zeta(2)*6/pi^2", "1"),
+            ("1/3+1/7", "10/21"),
+            ("0.1+0.2", "3/10"),
+            ("sqrt(8)+sqrt(2)", "3√2"),
+            ("1/sqrt(2)", "√2/2"),
+            ("sin(pi/3)", "√3/2"),
+            ("cos(pi/4)", "√2/2"),
+            ("ln(exp(3))/7", "3/7"),
+            ("beta_dirichlet(1)", "π/4"),
+        ] {
+            let result = result(expr, "rad");
+            let display = result.to_string_pretty();
+            assert!(display.starts_with(&format!("= {label}")), "{}: {}", expr, display);
+        }
+        let degrees = result("sin(60)", "deg").to_string_pretty();
+        assert!(degrees.starts_with("= √3/2 ≈ "), "{}", degrees);
+    }
+
+    #[test]
+    fn numeric_fallback_never_borrows_a_symbolic_identity() {
+        for expr in ["1.6449340668", "zeta(2.00000000000000001)", "zeta(2.000001)", "sin(30)"] {
+            let display = result(expr, "rad").to_string_pretty();
+            assert!(!display.contains("π²/6"), "{}: {}", expr, display);
+            assert!(!display.starts_with("= √3/2"), "{}: {}", expr, display);
+        }
+        let mut result = result("zeta(2)", "rad");
+        assert!(!result.to_string_big().contains("π²/6"));
+        assert!(result.set_radix(16));
+        assert!(!result.to_string_pretty().contains("π²/6"));
     }
 }

@@ -15,5 +15,6 @@ pub mod parser;
 mod prelude;
 mod radix;
 mod symbol_table;
+mod symbolic;
 mod test_helpers;
 pub mod text_utils;
