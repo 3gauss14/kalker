@@ -5,6 +5,7 @@
     import "./ConsoleLine.svelte";
     import { baseCommand, tokenize } from "./repl-input.mjs";
     import { normalizeLanguage, text } from "./language.mjs";
+    import { exportPreferences, importPreferences } from "./shared-settings.mjs";
     import { createEngineClient } from "./engine-client.mjs";
 
     const engine = createEngineClient(
@@ -52,9 +53,14 @@
     let currentBase = 10;
     let language = "en";
     const languageKey = "kalker.interfaceLanguage";
+    const baseKey = "kalker.numberBase";
     onMount(() => {
         let saved: string | null = null;
-        try { saved = localStorage.getItem(languageKey); } catch { /* storage may be disabled */ }
+        try {
+            saved = localStorage.getItem(languageKey);
+            const storedBase = Number(localStorage.getItem(baseKey));
+            if (Number.isInteger(storedBase) && storedBase >= 2 && storedBase <= 36) currentBase=storedBase;
+        } catch { /* storage may be disabled */ }
         language = normalizeLanguage(saved ?? navigator.language);
     });
 
@@ -62,15 +68,57 @@
         language = normalizeLanguage(tag);
         try { localStorage.setItem(languageKey, language); } catch { /* session choice still works */ }
     }
+    function chooseBase(base: number) {
+        currentBase=base;
+        try { localStorage.setItem(baseKey,String(base)); } catch { /* session choice still works */ }
+    }
     function saveLanguage(event: Event) {
         chooseLanguage((event.currentTarget as HTMLSelectElement).value);
     }
+    let lastDisplay = "";
+    let notice = "";
+    let settingsFile: HTMLInputElement;
     let busy = false;
     let destroyed = false;
     onDestroy(() => {
         destroyed = true;
         engine.dispose();
     });
+
+    async function copyResult() {
+        if (!lastDisplay) return;
+        try {
+            await navigator.clipboard.writeText(lastDisplay);
+            notice = text(language, "Copied.", "Скопировано.");
+        } catch {
+            notice = text(language, "Clipboard unavailable. Select the result to copy it.", "Буфер обмена недоступен. Выдели результат и скопируй вручную.");
+        }
+    }
+
+    function downloadConfig() {
+        const url = URL.createObjectURL(new Blob([exportPreferences(language, currentBase)], { type: "text/plain;charset=utf-8" }));
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = "kalker-config.toml";
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    async function uploadConfig() {
+        const file = settingsFile?.files?.[0];
+        if (!file) return;
+        try {
+            if (file.size > 65536) throw new Error("size");
+            const stored = importPreferences(await file.text());
+            if (stored.language) chooseLanguage(stored.language);
+            if (stored.base !== undefined) chooseBase(stored.base);
+            notice = text(language, "Loaded shared language and base settings.", "Совместимые настройки языка и основания загружены.");
+        } catch {
+            notice = text(language, "Invalid config: expected top-level language or base settings.", "Не удалось прочитать конфиг. Нужен язык или основание в начале файла.");
+        } finally {
+            settingsFile.value = "";
+        }
+    }
 
     function setCaret(pos: number) {
         inputElement.setSelectionRange(pos, pos);
@@ -150,12 +198,16 @@
         } else if (radix === null) {
             output = { text: text(language, "Invalid base. Use an integer between 2 and 36.", "Основание системы счисления должно быть целым числом от 2 до 36."), kind: "error" };
         } else if (radix !== undefined) {
-            currentBase = radix;
+            chooseBase(radix);
         } else {
             busy = true;
             try {
                 const response: string | undefined = await engine.evaluate(input, currentBase, language);
-                if (response !== undefined) output = { text: response, kind: /^(?::?help)(?:\s|$)/u.test(command) ? "help" : "result" };
+                if (response !== undefined) {
+                    const isHelp = /^(?::?help)(?:\s|$)/u.test(command) || command === ":why";
+                    output = { text: response, kind: isHelp ? "help" : "result" };
+                    if (!isHelp) lastDisplay = response;
+                }
             } catch (error) {
                 output = { text: error instanceof Error ? error.message : String(error), kind: "error" };
             } finally {
@@ -231,6 +283,13 @@
             <option value="ru" lang="ru">Русский</option>
         </select>
     </label>
+    <div class="utility-bar">
+        <button type="button" disabled={!lastDisplay} on:click={copyResult}>{text(language, "Copy result", "Копировать результат")}</button>
+        <button type="button" on:click={downloadConfig}>{text(language, "Export settings", "Экспорт настроек")}</button>
+        <button type="button" on:click={() => settingsFile.click()}>{text(language, "Import settings", "Импорт настроек")}</button>
+        <input type="file" accept=".toml,text/plain" hidden bind:this={settingsFile} on:change={uploadConfig} />
+        {#if notice}<span role="status">{notice}</span>{/if}
+    </div>
     <p class="precision-note">
         {text(language,
             "Web and mobile: 64-bit floats (about 15–16 significant digits). The desktop CLI supports adjustable precision, but some special functions use double precision on all platforms.",

@@ -17,10 +17,10 @@ use wasm_bindgen::prelude::*;
 use self::rounding::EstimationResult;
 
 #[cfg(feature = "rug")]
-pub(crate) type KalkFloat = rug::Float;
+pub type KalkFloat = rug::Float;
 
 #[cfg(not(feature = "rug"))]
-pub(crate) type KalkFloat = f64;
+pub type KalkFloat = f64;
 
 #[macro_export]
 #[cfg(not(feature = "rug"))]

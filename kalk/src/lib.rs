@@ -17,6 +17,7 @@ mod numerical;
 pub mod parser;
 mod prelude;
 mod radix;
+mod real_simplify;
 mod symbol_table;
 mod symbolic;
 mod test_helpers;

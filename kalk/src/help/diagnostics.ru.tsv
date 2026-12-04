@@ -123,3 +123,10 @@ Root check point must be real and finite	Точка проверки корня 
 Root search requires finite, unitless real endpoints and a < b	Границы поиска должны быть конечными действительными числами без единиц измерения, причём a<b.
 Grid size must be an integer from 8 through 4096	Размер сетки должен быть целым числом от 8 до 4096.
 abs(x) <= 2^53 - 1	модуль x не больше 2^53−1
+Local binder names must differ	Имена локальных переменных должны различаться.
+Precision comparison requires the adjustable-precision desktop backend	Для сравнения точности требуется настольная сборка с регулируемой точностью.
+Precision comparison requires working precision below 16384 bits	Для сравнения начальная точность должна быть меньше 16384 бит.
+Precision comparison requires a scalar result	Для сравнения точности нужен скалярный результат.
+Precision comparison requires finite results with matching units	Для сравнения нужны конечные результаты в одинаковых единицах.
+Expected an unreserved variable name for the real assumption	Для действительного предположения нужно незарезервированное имя переменной.
+Symbolic simplification supports bounded scalar arithmetic, calls and small integer literals	Символьное упрощение поддерживает ограниченную скалярную арифметику, вызовы и небольшие целые числа.

@@ -1,12 +1,35 @@
-![](logo.png)
+# Kalker Toolkit
 
-Kalker is a calculator program/website that supports user-defined variables, functions, differentiation, and integration. It runs on Windows, macOS, Linux, Android, and in web browsers (with WebAssembly).
+A terminal-first calculator with exact arithmetic, numerical diagnostics,
+and a shared Rust/WASM engine. **Kalker Toolkit is a working name** for the
+independently developed line in [3gauss14/kalker](https://github.com/3gauss14/kalker),
+currently distributed as a fork. The package and executable names still use
+`kalk` and `kalker` for compatibility.
 
-[![Crates.io](https://img.shields.io/crates/v/kalker)](https://crates.io/crates/kalker) ![npm](https://img.shields.io/npm/v/@paddim8/kalk) [![GitHub](https://img.shields.io/github/license/PaddiM8/kalk)](https://github.com/PaddiM8/kalker/blob/master/LICENSE) [![Docs.rs](https://docs.rs/kalk/badge.svg)](https://docs.rs/kalk/latest/kalk/) ![Build status](https://img.shields.io/github/actions/workflow/status/PaddiM8/kalker/build.yml?branch=master&label=build%20%26%20test)
+[Русский интерфейс](#русский-язык--russian-ui) ·
+[Runnable examples](examples/gallery/README.md) ·
+[Configuration](cli/preferences.md) ·
+[Application notes](docs/foundation.md) ·
+[Project roadmap](docs/roadmap.md) ·
+[Standalone migration checklist](docs/standalone.md)
 
-[Website - Try it out here!](https://kalker.xyz)
+Upstream: [PaddiM8/kalker](https://github.com/PaddiM8/kalker). Its website,
+package-manager entries and registries distribute upstream Kalker, not this
+fork. Keep the upstream attribution and [license](LICENSE) when distributing
+this code.
 
-<img src="preview.png" width="750">
+```text
+help matrix
+zeta(2)
+:lang ru
+help search система уравнений
+```
+
+**Check what actually runs:** `kalker --version` shows the build metadata and
+`kalker doctor` locates the executable, configuration and duplicate PATH
+entries. The [distribution guide](scripts/installation/README.md) explains
+how to use a separately verified Windows release without a Rust toolchain.
+A source checkout does not imply that a signed installer has been published.
 
 # Features
 
@@ -30,7 +53,7 @@ Kalker is a calculator program/website that supports user-defined variables, fun
 
 # Installation
 
-## Package managers
+## Upstream package-manager entries (not the Toolkit fork)
 
 ### macOS (Homebrew)
 `brew install kalker`
@@ -48,9 +71,13 @@ The most up to date version is also available as a [`flake`](https://search.nixo
 ### NetBSD
 `pkgin install kalker` (from the [`official repositories`](https://pkgsrc.se/math/kalker))
 
-## Binaries
+## Release artifacts
 
-Pre-compiled binaries for Linux, Windows, and macOS (64-bit) are available in the [releases page](https://github.com/PaddiM8/kalker/releases).
+Use [the fork’s releases](https://github.com/3gauss14/kalker/releases) only
+when an appropriate Toolkit release has actually been published. The
+[upstream releases](https://github.com/PaddiM8/kalker/releases) do not
+include Toolkit-specific commands. The manual release workflow can build
+artifacts and provenance without publishing automatically.
 
 ## Compiling
 
@@ -74,9 +101,9 @@ separate directories. Windows and Android package updates still require
 compatible signing and package identities.
 
 
-# Libraries
+# Upstream libraries
 
-There are currently three different libraries related to kalker.
+These registry links describe upstream libraries; build this project’s WASM from this checkout.
 
 * [kalk](https://crates.io/crates/kalk): The Rust crate that powers it all.
 * [@paddim8/kalk](https://www.npmjs.com/package/@paddim8/kalk): JavaScript bindings for `kalk`. This lets you use it in the browser thanks to WebAssembly.

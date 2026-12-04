@@ -92,12 +92,18 @@ pub(crate) fn read_literal(
     source_literal(&token.value)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ExactExpr {
     Value(BigRational),
     Var(String),
     Unary(TokenKind, Box<ExactExpr>),
     Binary(Box<ExactExpr>, TokenKind, Box<ExactExpr>),
+    Compare(Box<ExactExpr>, TokenKind, Box<ExactExpr>),
+    RelativePercent(Box<ExactExpr>, TokenKind, Box<ExactExpr>),
+    Assert(Box<ExactExpr>),
+    Boolean(bool),
+    Logic(Box<ExactExpr>, TokenKind, Box<ExactExpr>),
+    Not(Box<ExactExpr>),
 }
 
 fn parse<'a>(
@@ -108,6 +114,13 @@ fn parse<'a>(
     *fuel = fuel.checked_sub(1)?;
     Some(match expr {
         Expr::Literal(value) => ExactExpr::Value(read_literal(value, literals.next()?)?),
+        Expr::Boolean(value) => ExactExpr::Boolean(*value),
+        Expr::Unary(TokenKind::Not, e) => ExactExpr::Not(Box::new(parse(e, literals, fuel)?)),
+        Expr::Binary(a, op @ (TokenKind::And | TokenKind::Or), b) => ExactExpr::Logic(
+            Box::new(parse(a, literals, fuel)?),
+            op.clone(),
+            Box::new(parse(b, literals, fuel)?),
+        ),
         Expr::Group(inner) => parse(inner, literals, fuel)?,
         Expr::Var(identifier) if identifier.parameter_of_function.is_none() => {
             ExactExpr::Var(identifier.full_name.clone())
@@ -116,6 +129,15 @@ fn parse<'a>(
             op @ (TokenKind::Minus | TokenKind::Percent | TokenKind::Exclamation),
             inner,
         ) => ExactExpr::Unary(op.clone(), Box::new(parse(inner, literals, fuel)?)),
+        Expr::Binary(lhs, op @ (TokenKind::Plus | TokenKind::Minus), rhs)
+            if matches!(rhs.as_ref(), Expr::Unary(TokenKind::Percent, _)) =>
+        {
+            ExactExpr::RelativePercent(
+                Box::new(parse(lhs, literals, fuel)?),
+                op.clone(),
+                Box::new(parse(rhs, literals, fuel)?),
+            )
+        }
         Expr::Binary(
             lhs,
             op @ (TokenKind::Plus
@@ -129,6 +151,23 @@ fn parse<'a>(
             op.clone(),
             Box::new(parse(rhs, literals, fuel)?),
         ),
+        Expr::Binary(
+            lhs,
+            op @ (TokenKind::Equals
+            | TokenKind::NotEquals
+            | TokenKind::GreaterThan
+            | TokenKind::LessThan
+            | TokenKind::GreaterOrEquals
+            | TokenKind::LessOrEquals),
+            rhs,
+        ) => ExactExpr::Compare(
+            Box::new(parse(lhs, literals, fuel)?),
+            op.clone(),
+            Box::new(parse(rhs, literals, fuel)?),
+        ),
+        Expr::FnCall(id, args) if id.full_name == "assert" && args.len() == 1 => {
+            ExactExpr::Assert(Box::new(parse(&args[0], literals, fuel)?))
+        }
         _ => return None,
     })
 }
@@ -158,6 +197,64 @@ impl ExactExpr {
         }
     }
 
+    pub(crate) fn evaluate_comparison(
+        &self,
+        symbols: &crate::symbol_table::SymbolTable,
+    ) -> Result<Option<bool>, crate::errors::KalkError> {
+        let mut fuel = MAX_NODES;
+        let mut violation = None;
+        let result = self.truth(symbols, &mut fuel, &mut violation);
+        if let Some(message) = violation {
+            return Err(crate::errors::KalkError::EvaluationError(message.into()));
+        }
+        Ok(result)
+    }
+
+    fn truth(
+        &self,
+        symbols: &crate::symbol_table::SymbolTable,
+        fuel: &mut usize,
+        violation: &mut Option<&'static str>,
+    ) -> Option<bool> {
+        *fuel = fuel.checked_sub(1)?;
+        match self {
+            Self::Boolean(v) => Some(*v),
+            Self::Var(id) => symbols.get_exact_var(id)?.truth(symbols, fuel, violation),
+            Self::Not(inner) => Some(!inner.truth(symbols, fuel, violation)?),
+            Self::Logic(a, op, b) => {
+                let lhs = a.truth(symbols, fuel, violation)?;
+                match op {
+                    TokenKind::And if !lhs => Some(false),
+                    TokenKind::Or if lhs => Some(true),
+                    TokenKind::And | TokenKind::Or => b.truth(symbols, fuel, violation),
+                    _ => None,
+                }
+            }
+            Self::Assert(inner) => {
+                let truth = inner.truth(symbols, fuel, violation)?;
+                if !truth {
+                    *violation = Some("Assertion failed.");
+                    return None;
+                }
+                Some(true)
+            }
+            Self::Compare(lhs, op, rhs) => {
+                let a = lhs.visit(symbols, fuel, violation)?;
+                let b = rhs.visit(symbols, fuel, violation)?;
+                Some(match op {
+                    TokenKind::Equals => a == b,
+                    TokenKind::NotEquals => a != b,
+                    TokenKind::GreaterThan => a > b,
+                    TokenKind::LessThan => a < b,
+                    TokenKind::GreaterOrEquals => a >= b,
+                    TokenKind::LessOrEquals => a <= b,
+                    _ => return None,
+                })
+            }
+            _ => None,
+        }
+    }
+
     fn visit(
         &self,
         symbols: &crate::symbol_table::SymbolTable,
@@ -166,6 +263,21 @@ impl ExactExpr {
     ) -> Option<BigRational> {
         *fuel = fuel.checked_sub(1)?;
         let result = match self {
+            Self::RelativePercent(lhs, op, rhs) => {
+                let lhs = lhs.visit(symbols, fuel, violation)?;
+                let pct = rhs.visit(symbols, fuel, violation)?;
+                let change = &lhs * pct;
+                if *op == TokenKind::Plus {
+                    lhs + change
+                } else {
+                    lhs - change
+                }
+            }
+            Self::Compare(..)
+            | Self::Assert(_)
+            | Self::Boolean(_)
+            | Self::Logic(..)
+            | Self::Not(_) => return None,
             Self::Value(value) => value.clone(),
             Self::Var(identifier) => symbols
                 .get_exact_var(identifier)?

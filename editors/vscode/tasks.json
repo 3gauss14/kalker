@@ -1,0 +1,26 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Kalker: check active file",
+      "type": "process",
+      "command": "kalker",
+      "args": ["--check", "${file}"],
+      "problemMatcher": []
+    },
+    {
+      "label": "Kalker: run active file",
+      "type": "process",
+      "command": "kalker",
+      "args": ["--run", "${file}"],
+      "problemMatcher": []
+    },
+    {
+      "label": "Kalker: evaluate selection",
+      "type": "process",
+      "command": "kalker",
+      "args": ["--", "${selectedText}"],
+      "problemMatcher": []
+    }
+  ]
+}

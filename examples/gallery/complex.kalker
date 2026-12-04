@@ -1,0 +1,4 @@
+# Approximation check at a special argument.
+z = 1+2i;
+assert(abs(exp(ln(z))-z)<1e-10);
+z

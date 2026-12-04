@@ -1,3 +1,5 @@
+#[path = "plot_extended.rs"]
+mod extended;
 use crate::language::{active, tr};
 #[cfg(test)]
 mod tests {
@@ -119,6 +121,9 @@ fn render(
     viewport: (usize, usize),
 ) -> Option<Result<String, String>> {
     let input = input.trim();
+    if let Some(result) = extended::run(input, parser, precision, viewport) {
+        return Some(result);
+    }
     let (parametric, rest) = ["plotc", "plot"].iter().find_map(|command| {
         let rest = input.strip_prefix(command)?.trim_start();
         rest.strip_prefix('(')

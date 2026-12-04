@@ -107,6 +107,28 @@ impl SymbolTable {
         self.exact_vars.get(identifier).map(Arc::as_ref)
     }
 
+    pub(crate) fn same_definitions(&self, other: &Self) -> bool {
+        self.hashmap
+            .iter()
+            .filter(|(k, _)| k.as_str() != "var.ans")
+            .all(|(k, v)| other.hashmap.get(k) == Some(v))
+            && other
+                .hashmap
+                .iter()
+                .filter(|(k, _)| k.as_str() != "var.ans")
+                .all(|(k, v)| self.hashmap.get(k) == Some(v))
+            && self
+                .exact_vars
+                .iter()
+                .filter(|(k, _)| k.as_str() != "ans")
+                .all(|(k, v)| other.exact_vars.get(k) == Some(v))
+            && other
+                .exact_vars
+                .iter()
+                .filter(|(k, _)| k.as_str() != "ans")
+                .all(|(k, v)| self.exact_vars.get(k) == Some(v))
+    }
+
     pub fn contains_var(&self, identifier: &str) -> bool {
         prelude::is_constant(identifier)
             || identifier == "i"

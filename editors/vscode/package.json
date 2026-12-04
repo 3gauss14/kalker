@@ -1,0 +1,12 @@
+{
+  "name": "kalker-toolkit-language",
+  "displayName": "Kalker Toolkit Language",
+  "description": "Local .kalker syntax highlighting and task integration",
+  "version": "0.1.0",
+  "engines": { "vscode": "^1.80.0" },
+  "categories": ["Programming Languages"],
+  "contributes": {
+    "languages": [{ "id": "kalker", "aliases": ["Kalker"], "extensions": [".kalker"], "configuration": "./language-configuration.json" }],
+    "grammars": [{ "language": "kalker", "scopeName": "source.kalker", "path": "./syntaxes/kalker.tmLanguage.json" }]
+  }
+}

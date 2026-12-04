@@ -1,0 +1,5 @@
+# Chinese remainder theorem with noncoprime moduli.
+answer = crt([2,8],[6,9]);
+assert(answer[[1]] mod 6=2);
+assert(answer[[1]] mod 9=8);
+answer

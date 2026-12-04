@@ -37,20 +37,130 @@ pub fn evaluate(
     precision: u32,
     base: u8,
 ) -> Result<Option<CalculationResult>, String> {
+    evaluate_detailed(parser, input, precision, base).map_err(|error| error.message)
+}
+
+pub(crate) struct EvalFailure {
+    pub code: &'static str,
+    pub message: String,
+}
+
+pub(crate) fn evaluate_detailed(
+    parser: &mut parser::Context,
+    input: &str,
+    precision: u32,
+    base: u8,
+) -> Result<Option<CalculationResult>, EvalFailure> {
     let mut trial = parser.fork();
-    let mut result = parser::eval(&mut trial, input, precision)
-        .map_err(|error| annotate(&trial, input, error))?;
+    let mut result = parser::eval(&mut trial, input, precision).map_err(|error| EvalFailure {
+        code: error.code(),
+        message: annotate(&trial, input, error),
+    })?;
     if let Some(result) = &mut result {
         if base != 10 && !result.set_radix(base) {
-            return Err(tr(
-                "Base must be between 2 and 36.",
-                "Основание должно быть от 2 до 36.",
-            )
-            .into());
+            return Err(EvalFailure {
+                code: "invalid_radix",
+                message: tr(
+                    "Base must be between 2 and 36.",
+                    "Основание должно быть от 2 до 36.",
+                )
+                .into(),
+            });
         }
     }
     *parser = trial;
     Ok(result)
+}
+
+thread_local! {
+    static DISPLAY_DIGITS: std::cell::Cell<Option<usize>> = const {std::cell::Cell::new(None)};
+}
+
+pub fn display_digits(arg: &str) -> Result<(), String> {
+    let digits = if arg == "auto" {
+        None
+    } else {
+        Some(
+            arg.parse::<usize>()
+                .ok()
+                .filter(|n| (1..=100_000).contains(n))
+                .ok_or(tr(
+                    "Display digits must be 1 through 100000 or auto.",
+                    "Укажи число значащих цифр от 1 до 100000 или auto.",
+                ))?,
+        )
+    };
+    DISPLAY_DIGITS.set(digits);
+    Ok(())
+}
+
+fn render_decimal(value: &KalkValue, n: usize) -> String {
+    match value {
+        KalkValue::Number(re, im, unit) => {
+            let part = |f: &kalk::kalk_value::KalkFloat| {
+                if f == &0.0 {
+                    "0".into()
+                } else {
+                    f.to_string_radix(10, Some(n))
+                }
+            };
+            let mut s = if im == &0.0 {
+                part(re)
+            } else if re == &0.0 {
+                format!("{}i", part(im))
+            } else if im < &0.0 {
+                format!("{} - {}i", part(re), part(&im.clone().abs()))
+            } else {
+                format!("{} + {}i", part(re), part(im))
+            };
+            if let Some(unit) = unit {
+                s.push(' ');
+                s.push_str(unit);
+            }
+            s
+        }
+        KalkValue::Boolean(v) => v.to_string(),
+        KalkValue::Vector(v) => format!(
+            "({})",
+            v.iter()
+                .map(|x| render_decimal(x, n))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        KalkValue::Matrix(rows) => format!(
+            "[{}]",
+            rows.iter()
+                .map(|v| v
+                    .iter()
+                    .map(|x| render_decimal(x, n))
+                    .collect::<Vec<_>>()
+                    .join(", "))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ),
+    }
+}
+
+fn display_override(r: &CalculationResult, format: ScientificNotationFormat) -> Option<String> {
+    let n = DISPLAY_DIGITS.get()?;
+    // Nondecimal and engineering modes retain their existing specialized format.
+    if r.radix() != 10
+        || !matches!(format, ScientificNotationFormat::Normal)
+        || matches!(r.value(), KalkValue::Boolean(_))
+    {
+        return None;
+    }
+    let approx = render_decimal(r.value(), n);
+    let label = r.equation_label();
+    Some(if let Some(exact) = r.exact_form() {
+        if exact == approx {
+            format!("{label}= {exact}")
+        } else {
+            format!("{label}= {exact} ≈ {approx}")
+        }
+    } else {
+        format!("{label}≈ {approx}")
+    })
 }
 
 pub fn render(
@@ -76,7 +186,8 @@ pub fn render(
             Style::Latex => tex_result(r),
             Style::Markdown => format!("$$\n{}\n$$", tex_result(r)),
             _ => {
-                let text = r.to_string_pretty_format(format);
+                let text = display_override(r, format)
+                    .unwrap_or_else(|| r.to_string_pretty_format(format));
                 if no_leading_equal {
                     text.trim_start_matches(|c| c == '=' || c == '≈')
                         .trim_start()
@@ -86,7 +197,24 @@ pub fn render(
                 }
             }
         };
-        println!("{rendered}");
+        if style == Style::Pretty
+            && atty::is(atty::Stream::Stdout)
+            && std::env::var_os("NO_COLOR").is_none()
+        {
+            if let Some((exact, approximate)) = rendered.split_once(" ≈ ") {
+                println!(
+                    "{} ≈ {}",
+                    ansi_term::Colour::Green.paint(exact),
+                    ansi_term::Colour::Yellow.paint(approximate)
+                );
+            } else if rendered.starts_with('≈') {
+                println!("{}", ansi_term::Colour::Yellow.paint(rendered));
+            } else {
+                println!("{rendered}");
+            }
+        } else {
+            println!("{rendered}");
+        }
     }
 }
 
@@ -319,4 +447,69 @@ fn tex_value(value: &KalkValue) -> String {
 
 pub fn print_err(msg: &str) {
     eprintln!("{msg}");
+}
+
+pub fn copy_result(result: &CalculationResult, style: &str) -> Result<(), String> {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let text = match style {
+        "" | "plain" => result.to_string_big(),
+        "latex" => tex_result(result),
+        "markdown" => format!("$$\n{}\n$$", tex_result(result)),
+        _ => {
+            return Err(tr(
+                "Usage: :copy [plain|latex|markdown]",
+                "Формат: :copy [plain|latex|markdown]",
+            )
+            .into())
+        }
+    };
+    #[cfg(windows)]
+    let clip = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or(tr(
+            "SystemRoot is missing.",
+            "Переменная SystemRoot недоступна.",
+        ))?
+        .join("System32")
+        .join("clip.exe");
+    #[cfg(windows)]
+    let programs: &[(&str, &[&str])] = &[(clip.to_str().ok_or("Invalid clip.exe path")?, &[])];
+    #[cfg(target_os = "macos")]
+    let programs: &[(&str, &[&str])] = &[("/usr/bin/pbcopy", &[])];
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let programs: &[(&str, &[&str])] = &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"])];
+    #[cfg(windows)]
+    let data: Vec<u8> = std::iter::once(0xfeff)
+        .chain(text.encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    #[cfg(not(windows))]
+    let data = text.into_bytes();
+    for (program, args) in programs {
+        if let Ok(mut child) = Command::new(program)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            let wrote = child
+                .stdin
+                .take()
+                .map(|mut p| p.write_all(&data).is_ok())
+                .unwrap_or(false);
+            if child.wait().map(|s| s.success()).unwrap_or(false) && wrote {
+                return Ok(());
+            }
+        }
+    }
+    Err(tr(
+        "System clipboard is unavailable.",
+        "Системный буфер обмена недоступен.",
+    )
+    .into())
 }

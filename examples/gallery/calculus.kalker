@@ -1,0 +1,4 @@
+# Split integration at an interior cusp.
+q = quad_split(abs(x),x,[-1,0,1]);
+assert(abs(q-1)<1e-7);
+q

@@ -63,3 +63,11 @@ their variables and functions. A calculation that runs longer than five
 seconds is stopped; use Cancel or Escape to stop it sooner. Stopping a
 calculation also resets variables and functions, and the UI tells you when
 this happens.
+
+## Offline standalone build
+
+Serve the full `web/public/` directory, not only its `build/` subdirectory.
+The standalone HTML registers the scoped worker only on HTTPS or localhost.
+After one successful load, the active worker serves a coherent cached HTML and
+asset generation; updates activate when tabs using the old generation close.
+An embedded `kalk-calculator` does not independently register this worker.

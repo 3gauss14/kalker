@@ -50,11 +50,15 @@ jobs:
             make
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-rust
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/installation/test-installer.ps1
       - run: set -e; cargo test --workspace --locked
       - run: set -e; cargo test -p kalk --no-default-features --locked
       - run: set -e; cargo build -p kalker --locked && node scripts/parity-cli.mjs "${{ matrix.binary }}"
+      - run: set -e; node scripts/installation/test-distribution.mjs "${{ matrix.binary }}"
       - if: runner.os == 'Linux'
-        run: python3 scripts/test-release-artifact.py
+        run: python3 scripts/test-release-artifact.py && python3 scripts/installation/test-manifests.py
 
   web:
     runs-on: ubuntu-24.04

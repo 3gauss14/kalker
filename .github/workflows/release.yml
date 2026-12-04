@@ -3,8 +3,13 @@ name: Prepare release artifacts
 on:
   workflow_dispatch:
     inputs:
+      channel:
+        description: Distribution channel (not an automatic update source)
+        type: choice
+        options: [stable, experimental]
+        default: stable
       draft_release:
-        description: Create a GitHub draft for an existing vMAJOR.MINOR.PATCH tag in 3gauss14/kalker
+        description: Create a GitHub draft for an existing stable or experimental tag in 3gauss14/kalker
         type: boolean
         default: false
 
@@ -16,6 +21,10 @@ env:
 
 jobs:
   desktop:
+    env:
+      KALKER_BUILD_COMMIT: ${{ github.sha }}
+      KALKER_RELEASE_CHANNEL: ${{ inputs.channel }}
+      KALKER_RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -67,6 +76,16 @@ jobs:
       - if: runner.os == 'macOS'
         run: python3 scripts/release-artifact.py zip "${{ matrix.binary }}" "build/${{ matrix.asset }}" --executable
       - if: runner.os == 'Windows'
+        name: Smoke-test Windows executable without MSYS2 on PATH
+        shell: pwsh
+        run: |
+          $bin = Join-Path (Get-Location) 'build/kalker-windows.exe'
+          $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
+          $answer = & $bin --raw '2+2'
+          if ($LASTEXITCODE -ne 0 -or [double]($answer -join '') -ne 4) {
+              throw "The bare Windows executable failed without platform build tools on PATH."
+          }
+      - if: runner.os == 'Windows' && inputs.channel == 'stable'
         name: Build Windows installer
         run: |
           set -e
@@ -74,6 +93,16 @@ jobs:
           export PATH="/c/Program Files (x86)/WiX Toolset v3.14/bin:$PATH"
           cargo install cargo-wix --version 0.3.1 --locked
           cargo wix --package kalker --no-build --nocapture --output build/kalker-windows.msi
+      - if: runner.os == 'Windows'
+        name: Stage portable and managed installation assets
+        run: |
+          set -e
+          mkdir -p portable
+          cp build/kalker-windows.exe portable/kalker.exe
+          : > portable/kalker.portable
+          cp scripts/installation/README.md portable/INSTALL.md
+          python scripts/release-artifact.py zip portable build/kalker-windows-portable.zip
+          cp cli/src/distribution/kalker-install.ps1 build/kalker-install.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ matrix.os }}
@@ -121,8 +150,11 @@ jobs:
           path: build
           merge-multiple: true
       - name: Generate and verify checksums
+        env:
+          CHANNEL: ${{ inputs.channel }}
         run: |
-          assets=(kalker-linux kalker-macOS-arm64.zip kalker-windows.exe kalker-windows.msi kalker-web.zip kalker-mobile-web.zip)
+          assets=(kalker-linux kalker-macOS-arm64.zip kalker-windows.exe kalker-windows-portable.zip kalker-install.ps1 kalker-web.zip kalker-mobile-web.zip)
+          [[ "$CHANNEL" != stable ]] || assets+=(kalker-windows.msi)
           python3 scripts/release-artifact.py manifest build "${assets[@]}"
           python3 scripts/release-artifact.py verify build "${assets[@]}"
       - uses: actions/upload-artifact@v4
@@ -137,16 +169,37 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: release-assets
           path: build
-      - name: Validate tag and stage release draft
+      - name: Validate tag and release channel
+        env:
+          CHANNEL: ${{ inputs.channel }}
+        run: |
+          case "$CHANNEL" in
+            stable)
+              [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+              version="$(python3 -c 'import tomllib; print(tomllib.load(open("cli/Cargo.toml","rb"))["package"]["version"])')"
+              [[ "$GITHUB_REF_NAME" == "v$version" ]]
+              ;;
+            experimental) [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-exp\.[0-9]+$ ]];;
+            *) exit 1;;
+          esac
+          (cd build && sha256sum --strict -c SHA256SUMS)
+      - name: Create signed build attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: build/*
+      - name: Stage GitHub release draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHANNEL: ${{ inputs.channel }}
         run: |
-          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          (cd build && sha256sum --strict -c SHA256SUMS)
-          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes --notes-file scripts/release-notes.md build/*
+          assets=()
+          [[ "$CHANNEL" == stable ]] || assets+=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft "${assets[@]}" --generate-notes --notes-file scripts/release-notes.md build/*

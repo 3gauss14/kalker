@@ -14,6 +14,7 @@ pub struct CalculationResult {
     exact_explanation: Option<&'static str>,
     equation_variable: Option<String>,
     equation_variables: Vec<String>,
+    trace: Option<(String, String)>,
 }
 
 // Wraps around KalkValue since enums don't work
@@ -44,6 +45,7 @@ impl CalculationResult {
             exact_explanation: None,
             equation_variable,
             equation_variables,
+            trace: None,
         }
     }
 
@@ -96,26 +98,34 @@ impl CalculationResult {
             && (self.is_approximation || matches!(&self.value, KalkValue::Number(..)))
     }
 
-    /// Explain the provenance of the last result, without inferring an exact
-    /// form from the numerical value or promising a number of accurate digits.
+    pub(crate) fn set_trace(&mut self, trace: Option<(String, String)>) {
+        self.trace = trace;
+    }
+
+    /// Explain the provenance without claiming a certified numerical error bound.
     #[wasm_bindgen(js_name = explanation)]
     pub fn explanation(&self) -> String {
-        if let Some(reason) = self.exact_explanation {
-            reason.into()
-        } else if self.is_approximation() {
-            "The numerical backend evaluated this expression; no exact form was proven for this result.".into()
-        } else {
-            "This result has no exact scalar form to display.".into()
-        }
+        self.explanation_language("en")
     }
 
     #[wasm_bindgen(js_name = localizedExplanation)]
     pub fn explanation_language(&self, tag: &str) -> String {
-        if crate::locale::Locale::from_tag(tag) == Some(crate::locale::Locale::Russian) {
-            crate::locale::detail_ru(&self.explanation()).into_owned()
+        let russian = crate::locale::Locale::from_tag(tag) == Some(crate::locale::Locale::Russian);
+        let reason = self.exact_explanation.unwrap_or_else(|| if self.is_approximation() {
+            "The numerical backend evaluated this expression; no exact form was proven for this result."
         } else {
-            self.explanation()
+            "This result has no exact scalar form to display."
+        });
+        let mut reason = if russian {
+            crate::locale::detail_ru(reason).into_owned()
+        } else {
+            reason.into()
+        };
+        if let Some((en, ru)) = &self.trace {
+            reason.push('\n');
+            reason.push_str(if russian { ru } else { en });
         }
+        reason
     }
 
     #[allow(dead_code)]
@@ -254,6 +264,20 @@ impl CalculationResult {
 
 impl CalculationResult {
     /// Borrow the typed numerical result for Rust consumers.
+    pub fn radix(&self) -> u8 {
+        self.radix
+    }
+    pub fn equation_label(&self) -> String {
+        if let Some(name) = &self.equation_variable {
+            return format!("{name} ");
+        }
+        if self.equation_variables.len() > 1 {
+            let mut vars = self.equation_variables.clone();
+            vars.sort();
+            return format!("({}) ", vars.join(", "));
+        }
+        String::new()
+    }
     pub fn value(&self) -> &KalkValue {
         &self.value
     }

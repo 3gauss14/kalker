@@ -160,3 +160,45 @@ impl KalkError {
         }
     }
 }
+
+impl KalkError {
+    /// Stable error identifier. Human-readable messages, including translations,
+    /// are deliberately not the identifier.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::CannotIndexByImaginary
+            | Self::CanOnlyIndexX
+            | Self::IncorrectAmountOfIndexes(..)
+            | Self::ItemOfIndexDoesNotExist(_) => "invalid_index",
+            Self::CannotShiftByImaginary | Self::InvalidOperator => "invalid_operation",
+            Self::Expected(_)
+            | Self::ExpectedDx
+            | Self::ExpectedIf
+            | Self::UnexpectedToken(..)
+            | Self::UnableToParseExpression
+            | Self::InvalidComprehension(_) => "syntax_error",
+            Self::ExpectedReal
+            | Self::IncompatibleTypesForOperation(..)
+            | Self::UnexpectedType(..) => "type_mismatch",
+            Self::IncompatibleDimensions(..)
+            | Self::IncompatibleVectorsMatrixes
+            | Self::InconsistentColumnWidths => "dimensions_mismatch",
+            Self::IncorrectAmountOfArguments(..) => "argument_count",
+            Self::InvalidBase | Self::UnrecognizedBase => "invalid_radix",
+            Self::InvalidNumberLiteral(_) => "invalid_number",
+            Self::InvalidUnit => "invalid_unit",
+            Self::StackOverflow => "recursion_limit",
+            Self::TimedOut => "timed_out",
+            Self::Interrupted => "cancelled",
+            Self::VariableReferencesItself => "recursive_definition",
+            Self::PiecewiseConditionsAreFalse => "no_matching_piece",
+            Self::EvaluationError(_) => "evaluation_error",
+            Self::UndefinedFn(_) => "undefined_function",
+            Self::UndefinedVar(_) => "undefined_variable",
+            Self::UnableToInvert(_) => "inversion_failed",
+            Self::UnableToSolveEquation(_) => "solve_failed",
+            Self::UnableToOverrideConstant(_) => "reserved_name",
+            Self::Unknown | Self::WasStmt(_) => "unknown_error",
+        }
+    }
+}

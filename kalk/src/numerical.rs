@@ -256,12 +256,29 @@ pub fn integrate(
     expr: &Expr,
     variable: &str,
 ) -> Result<KalkValue, KalkError> {
-    Ok(integral_estimate(context, a, b, expr, variable, IntegralOptions::default())?.value)
+    let report = integral_estimate(context, a, b, expr, variable, IntegralOptions::default())?;
+    let error = crate::primitive!(report.error.clone());
+    let evaluations = report.evaluations;
+    let (conditioning_en, conditioning_ru) = if report.poorly_conditioned {
+        (
+            " Cancellation or poor conditioning detected.",
+            " Обнаружена потеря точности или плохая обусловленность.",
+        )
+    } else {
+        ("", "")
+    };
+    context.trace=Some((
+        format!("Adaptive quadrature: {evaluations} evaluations; estimated absolute error {error:.6e}. Stopped at the numerical tolerance.{conditioning_en}"),
+        format!("Адаптивная квадратура: число вычислений {evaluations}; оценка абсолютной погрешности {error:.6e}. Остановка по численному допуску.{conditioning_ru}"),
+    ));
+    Ok(report.value)
 }
 
 #[path = "numerical_diagnostics.rs"]
 mod diagnostics;
 pub(crate) use diagnostics::{integrate_check, root_check, roots};
+#[path = "numerical_extensions.rs"]
+pub(crate) mod extensions;
 
 #[derive(Clone, Copy)]
 struct IntegralOptions {
@@ -680,6 +697,24 @@ fn tanh_sinh_panel(
     Ok(None)
 }
 
+fn record_newton(ctx: &mut interpreter::Context, iterations: usize, residual: f64, zero: bool) {
+    let (reason, ru) = if zero {
+        (
+            "zero residual at working precision",
+            "нулевая невязка при рабочей точности",
+        )
+    } else {
+        (
+            "step and residual checks passed",
+            "шаг и невязка прошли численную проверку",
+        )
+    };
+    ctx.trace=Some((
+        format!("Newton method: {iterations} iterations; maximum absolute residual {residual:.6e}; {reason}."),
+        format!("Метод Ньютона: число итераций {iterations}; максимальная абсолютная невязка {residual:.6e}; {ru}."),
+    ));
+}
+
 pub fn find_root(
     context: &mut interpreter::Context,
     expr: &Expr,
@@ -696,13 +731,14 @@ pub fn find_root(
         let mut initial = KalkValue::from(1.0);
         let mut last_step: Option<KalkFloat> = None;
         let mut baseline: Option<KalkFloat> = None;
-        for _ in 0..100 {
+        for iteration in 0..100 {
             let f = at(initial.clone())?;
             if !f.is_finite() {
                 return Err(failure());
             }
             let residual = norm(&f);
             if residual == 0.0 {
+                record_newton(ctx, iteration, 0.0, true);
                 return Ok(initial);
             }
             let initial_residual = baseline.get_or_insert(residual.clone());
@@ -736,6 +772,12 @@ pub fn find_root(
             {
                 let confirmed = at(next.clone())?;
                 if confirmed.is_finite() && norm(&confirmed) <= initial_residual.clone() * 1e-10 {
+                    record_newton(
+                        ctx,
+                        iteration + 1,
+                        crate::primitive!(norm(&confirmed)),
+                        false,
+                    );
                     return Ok(next);
                 }
             }
@@ -785,12 +827,13 @@ pub fn solve_equation_system(
         let mut x = vec![1.0; n];
         let mut previous_step_small = false;
         let mut initial_residuals = None;
-        for _ in 0..100 {
+        for iteration in 0..100 {
             let residuals = at(&x)?;
             let result = |values: Vec<f64>| {
                 KalkValue::Vector(values.into_iter().map(KalkValue::from).collect())
             };
             if residuals.iter().all(|&residual| residual == 0.0) {
+                record_newton(ctx, iteration, 0.0, true);
                 return Ok(result(x));
             }
             let baseline = initial_residuals.get_or_insert_with(|| residuals.clone());
@@ -843,6 +886,12 @@ pub fn solve_equation_system(
                         end.abs() <= start.abs() * 1e-10 || end.abs() <= current.abs()
                     },
                 ) {
+                    record_newton(
+                        ctx,
+                        iteration + 1,
+                        confirmed.iter().map(|x| x.abs()).fold(0., f64::max),
+                        false,
+                    );
                     return Ok(result(x));
                 }
             }

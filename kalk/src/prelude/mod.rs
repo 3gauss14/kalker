@@ -15,6 +15,8 @@ mod integer_math;
 mod lambert_erf;
 pub(crate) mod matrix_methods;
 mod poly_beta_gamma;
+mod project_algebra;
+mod project_stats;
 mod zeta;
 mod zeta_zeros;
 
@@ -235,10 +237,12 @@ pub fn is_prelude_func(identifier: &str) -> bool {
                 | "contourint"
                 | "assert"
                 | "linresidual"
+                | "verify_precision"
                 | "roots"
                 | "rootcheck"
                 | "integratecheck"
         )
+        || crate::numerical::extensions::supports(identifier)
         || everyday::lookup(identifier).is_some()
         || UNARY_FUNCS.contains_key(identifier)
         || BINARY_FUNCS.contains_key(identifier)

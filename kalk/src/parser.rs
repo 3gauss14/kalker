@@ -1293,6 +1293,7 @@ pub struct PlotSampler {
     #[cfg(feature = "rug")]
     precision: u32,
     variable: Identifier,
+    second: Option<Identifier>,
     expression: Expr,
 }
 
@@ -1300,7 +1301,22 @@ impl PlotSampler {
     /// Evaluate one sample, giving it no more than `remaining_ms` of the
     /// caller's remaining wall-clock budget.
     pub fn sample(&mut self, parameter: f64, remaining_ms: u32) -> Result<(f64, f64), KalkError> {
+        self.sample2(parameter, 0.0, remaining_ms)
+    }
+
+    pub fn sample2(
+        &mut self,
+        parameter: f64,
+        second: f64,
+        remaining_ms: u32,
+    ) -> Result<(f64, f64), KalkError> {
         use crate::kalk_value::KalkValue;
+        if let Some(name) = &self.second {
+            self.symbols.set(Stmt::VarDecl(
+                name.clone(),
+                Box::new(Expr::Preevaluated(KalkValue::from(second))),
+            ));
+        }
         self.symbols.set(Stmt::VarDecl(
             self.variable.clone(),
             Box::new(Expr::Preevaluated(KalkValue::from(parameter))),
@@ -1337,31 +1353,66 @@ pub fn prepare_plot(
     upper: &str,
     #[cfg(feature = "rug")] precision: u32,
 ) -> Result<(PlotSampler, f64, f64), KalkError> {
-    let tokens = Lexer::new(variable).lex();
-    let name = match &tokens[..] {
-        [first, end]
-            if first.kind == TokenKind::Identifier
-                && first.value == variable
-                && end.kind == TokenKind::Eof =>
-        {
-            &first.value
-        }
-        _ => {
-            return Err(KalkError::Expected(
-                "a plot variable name, such as x".into(),
-            ))
-        }
-    };
+    prepare_plot_inner(
+        context,
+        expression,
+        variable,
+        None,
+        lower,
+        upper,
+        #[cfg(feature = "rug")]
+        precision,
+    )
+}
+
+pub fn prepare_plane(
+    context: &mut Context,
+    expression: &str,
+    real: &str,
+    imaginary: &str,
+    #[cfg(feature = "rug")] precision: u32,
+) -> Result<PlotSampler, KalkError> {
+    prepare_plot_inner(
+        context,
+        expression,
+        real,
+        Some(imaginary),
+        "0",
+        "1",
+        #[cfg(feature = "rug")]
+        precision,
+    )
+    .map(|(sampler, _, _)| sampler)
+}
+
+fn prepare_plot_inner(
+    context: &mut Context,
+    expression: &str,
+    variable: &str,
+    second: Option<&str>,
+    lower: &str,
+    upper: &str,
+    #[cfg(feature = "rug")] precision: u32,
+) -> Result<(PlotSampler, f64, f64), KalkError> {
     let mut sandbox = context.fork();
     let symbols = sandbox.symbol_table.get_mut();
-    if name == "ans"
-        || name == "i"
-        || crate::prelude::is_constant(name)
-        || symbols.contains_fn(name)
-        || symbols.contains_unit(name)
-    {
+    for name in std::iter::once(variable).chain(second) {
+        let tokens = Lexer::new(name).lex();
+        if !matches!(&tokens[..], [first, end] if first.kind == TokenKind::Identifier && first.value == name && end.kind == TokenKind::Eof)
+            || name == "ans"
+            || name == "i"
+            || crate::prelude::is_constant(name)
+            || symbols.contains_fn(name)
+            || symbols.contains_unit(name)
+        {
+            return Err(KalkError::Expected(
+                "an unreserved plot variable name".into(),
+            ));
+        }
+    }
+    if second == Some(variable) {
         return Err(KalkError::Expected(
-            "a plot variable name, not a reserved name".into(),
+            "two different plotting variables".into(),
         ));
     }
 
@@ -1406,7 +1457,8 @@ pub fn prepare_plot(
     // namespaces the sampling variable, so functions called by the plot
     // keep their original globals even when a name is being sampled.
     let scope = Identifier::from_full_name("#plot");
-    let variable = Identifier::parameter_from_name(name, &scope.full_name);
+    let variable = Identifier::parameter_from_name(variable, &scope.full_name);
+    let second = second.map(|name| Identifier::parameter_from_name(name, &scope.full_name));
     sandbox.tokens = Lexer::new(expression).lex();
     sandbox.pos = 0;
     let raw = match parse_stmt(&mut sandbox)? {
@@ -1421,7 +1473,14 @@ pub fn prepare_plot(
             ))
         }
     };
-    let function = Stmt::FnDecl(scope, vec![variable.full_name.clone()], raw);
+    let function = Stmt::FnDecl(
+        scope,
+        std::iter::once(&variable)
+            .chain(second.as_ref())
+            .map(|name| name.full_name.clone())
+            .collect(),
+        raw,
+    );
     let expression = match analysis::analyse_stmt(sandbox.symbol_table.get_mut(), function)? {
         Stmt::FnDecl(_, _, body)
             if !matches!(*body, Expr::Equation(..) | Expr::EquationSystem(..)) =>
@@ -1445,6 +1504,7 @@ pub fn prepare_plot(
             #[cfg(feature = "rug")]
             precision,
             variable,
+            second,
             expression,
         },
         lower,
@@ -1559,4 +1619,132 @@ pub fn unresolved_call(input: &str, undefined: &str) -> Option<(String, usize)> 
         return None;
     }
     Some((candidate.value.clone(), candidate.span.0))
+}
+
+impl Context {
+    /// Compare persistent definitions, excluding the previous answer.
+    pub fn definitions_equal(&mut self, other: &mut Self) -> bool {
+        self.symbol_table
+            .get_mut()
+            .same_definitions(other.symbol_table.get_mut())
+    }
+
+    /// User-defined names, excluding built-in constants and the previous answer.
+    pub fn user_definitions(&mut self) -> Vec<(String, &'static str)> {
+        let table = self.symbol_table.get_mut();
+        let mut result = table
+            .hashmap
+            .values()
+            .filter_map(|statement| match statement {
+                Stmt::VarDecl(id, _)
+                    if !matches!(id.full_name.as_str(), "i" | "ans")
+                        && !id.full_name.starts_with(['$', '.']) =>
+                {
+                    Some((id.full_name.clone(), "variable"))
+                }
+                Stmt::FnDecl(id, _, _) => Some((id.full_name.clone(), "function")),
+                Stmt::UnitDecl(from, to, _) if !is_default_unit_pair(from, to) => {
+                    Some((from.clone(), "unit"))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        result.sort_unstable();
+        result.dedup();
+        result
+    }
+
+    /// Remove user definitions matching a name, preserving built-in constants and angle units.
+    pub fn forget_definition(&mut self, name: &str) -> bool {
+        if matches!(name, "i" | "ans" | "rad" | "deg") || crate::prelude::is_constant(name) {
+            return false;
+        }
+        let table = self.symbol_table.get_mut();
+        let mut removed = table.get_and_remove_var(name).is_some();
+        removed |= table.get_and_remove_fn(name).is_some();
+        let before = table.hashmap.len();
+        table
+            .hashmap
+            .retain(|_, stmt| !matches!(stmt, Stmt::UnitDecl(a,b,_) if a == name || b == name));
+        if table.hashmap.len() != before {
+            removed = true;
+            table.unit_types.clear();
+            for statement in table.hashmap.values() {
+                if let Stmt::UnitDecl(a, b, _) = statement {
+                    table.unit_types.insert(a.clone(), ());
+                    table.unit_types.insert(b.clone(), ());
+                }
+            }
+        }
+        removed
+    }
+}
+
+fn is_default_unit_pair(a: &str, b: &str) -> bool {
+    matches!((a, b), ("rad", "deg") | ("deg", "rad"))
+}
+
+impl Context {
+    /// The public names and ordered argument names of user-defined functions.
+    pub fn user_function_signatures(&mut self) -> Vec<(String, Vec<String>)> {
+        let table = self.symbol_table.get_mut();
+        let mut signatures = table
+            .hashmap
+            .values()
+            .filter_map(|statement| match statement {
+                Stmt::FnDecl(id, parameters, _) if !id.full_name.starts_with(['$', '.']) => {
+                    let prefix = format!("{}-", id.pure_name);
+                    let arguments = parameters
+                        .iter()
+                        .map(|parameter| {
+                            parameter
+                                .strip_prefix(&prefix)
+                                .unwrap_or(parameter)
+                                .to_string()
+                        })
+                        .collect();
+                    Some((id.full_name.clone(), arguments))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        signatures.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        signatures
+    }
+}
+
+/// Format a bounded symbolic expression under the stated real-variable
+/// assumption. No user definitions or numeric operations are executed.
+pub fn simplify_real(
+    context: &mut Context,
+    input: &str,
+    variable: &str,
+) -> Result<String, KalkError> {
+    let lexed = Lexer::new(variable).lex();
+    let valid = matches!(lexed.as_slice(),[token,eof] if token.kind == TokenKind::Identifier && token.value == variable && eof.kind == TokenKind::Eof);
+    if !valid
+        || variable.len() > 64
+        || crate::prelude::is_constant(variable)
+        || crate::prelude::is_prelude_func(variable)
+        || matches!(variable, "i" | "ans")
+        || context.symbol_table.get_mut().contains_unit(variable)
+    {
+        return Err(KalkError::EvaluationError(
+            "Expected an unreserved variable name for the real assumption".into(),
+        ));
+    }
+    let mut scratch = context.fork();
+    // In this isolated symbolic context the chosen name is a variable,
+    // even if the calculator session defines a function with that name.
+    scratch.symbol_table.get_mut().get_and_remove_fn(variable);
+    let id = Identifier::from_full_name(variable);
+    scratch
+        .symbol_table
+        .get_mut()
+        .insert(Stmt::VarDecl(id, Box::new(Expr::Literal(crate::float!(0)))));
+    let statements = parse(&mut scratch, input)?;
+    let [Stmt::Expr(expr)] = statements.as_slice() else {
+        return Err(KalkError::UnableToParseExpression);
+    };
+    crate::real_simplify::simplify(expr, variable)
 }

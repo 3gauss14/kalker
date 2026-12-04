@@ -920,3 +920,9 @@ mod tests {
         assert!((large / 5e200 - 1.0).abs() < 1e-14);
     }
 }
+
+mod advanced;
+pub(crate) use advanced::{
+    charpoly, cholesky, detq, eigencheck, eigh, invq, leastsq, linsolve_method, linsolveq, lu,
+    matcond, matnorms, pinv, qr, rrefq, sparsemv, svd, tridisolve,
+};

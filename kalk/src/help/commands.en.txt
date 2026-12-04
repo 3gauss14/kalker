@@ -37,3 +37,7 @@ Existing configuration files
   Linux: ~/.config/kalker/
   macOS: ~/Library/Application Support/kalker/
   Windows: %APPDATA%/kalker/
+
+  :copy [plain|latex|markdown]   Copy the last result through the system clipboard.
+  :display N|auto                Choose significant output digits independently of working precision.
+  help examples TOPIC           Show a runnable function example and a related category example.

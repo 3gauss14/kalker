@@ -1,0 +1,6 @@
+# Linear regression: slope, intercept, R², residuals.
+x = [1,2,3,4];
+y = [5,7,9,11];
+fit = linregress(x,y);
+assert(abs(fit[[1]]-2)<1e-12);
+fit

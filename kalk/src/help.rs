@@ -109,6 +109,27 @@ fn normalized(input: &str) -> String {
     input.trim().to_lowercase()
 }
 
+fn ru_term(word: &str) -> &str {
+    match word {
+        "разбиения" | "разбиений" | "разбиение" | "разбиениями" => {
+            "разбиение"
+        }
+        "матрица" | "матрицы" | "матриц" | "матрицу" | "матрицей" => {
+            "матрица"
+        }
+        "уравнение" | "уравнения" | "уравнений" | "уравнению" => {
+            "уравнение"
+        }
+        "интеграл" | "интегралы" | "интегралов" | "интеграла" => {
+            "интеграл"
+        }
+        "делитель" | "делители" | "делителей" => "делитель",
+        "предел" | "пределы" | "пределов" => "предел",
+        "корень" | "корни" | "корней" | "корня" => "корень",
+        _ => word,
+    }
+}
+
 fn words(input: &str) -> impl Iterator<Item = &str> {
     input
         .split(|c: char| !c.is_alphanumeric())
@@ -151,6 +172,11 @@ fn entry_match(query: &str) -> Option<&'static Entry> {
     ENTRIES
         .iter()
         .find(|entry| entry.names().any(|name| normalized(name) == query))
+}
+
+/// Canonical call syntax for editor and REPL hints.
+pub fn signature(name: &str) -> Option<&'static str> {
+    entry_match(&normalized(name)).map(|entry| entry.signature)
 }
 
 fn entry_text(entry: &Entry, locale: Locale) -> String {
@@ -254,7 +280,7 @@ fn search_for(query: &str, locale: Locale) -> Vec<&'static Entry> {
     }
 
     fn match_score(field: &str, query: &str) -> usize {
-        if words(field).any(|word| word == query) {
+        if words(field).any(|word| word == query || ru_term(word) == ru_term(query)) {
             2
         } else if query.chars().count() >= 3 && words(field).any(|word| word.starts_with(query)) {
             1
@@ -419,6 +445,32 @@ pub fn render_for(query: &str, locale: Locale) -> String {
         .map_or((normalized_query.as_str(), false), |rest| {
             (rest.trim(), true)
         });
+    if let Some(topic) = query
+        .strip_prefix("examples ")
+        .or_else(|| query.strip_suffix(" --examples"))
+    {
+        let topic = topic.trim();
+        if let Some(e) = entries(locale)
+            .iter()
+            .find(|e| e.names().any(|name| normalized(name) == topic))
+        {
+            let category = categories(locale)
+                .iter()
+                .find(|category| category.id == e.category);
+            let mut shown = entry_text(e, locale);
+            if let Some(category) = category {
+                if category.example != e.example {
+                    let _ = write!(
+                        shown,
+                        "\n{} {}",
+                        locale.text("From this category:", "Из этого раздела:"),
+                        category.example
+                    );
+                }
+            }
+            return shown;
+        }
+    }
     let explicit_function = query.ends_with("()");
     let query = query.strip_suffix("()").unwrap_or(query);
     if !forced_search {
@@ -473,7 +525,21 @@ Example: plotc(exp(i*t), t, 0, 2*pi)"
             .iter()
             .find(|e| e.names().any(|name| normalized(name) == query))
         {
-            return entry_text(entry, locale);
+            let mut shown = entry_text(entry, locale);
+            let related = match entry.name {
+                "linsolve" | "linsolveq" => "rref, rank, linresidual",
+                "integrate" | "integratecheck" => "quad_split, quad_improper, integrate_info",
+                "polyroots" => "polyisolate, polyfactor, quadexact",
+                "zeta" => "zetazero, beta_dirichlet",
+                "fft" => "ifft, dft, window, spectrum",
+                _ => entry.category,
+            };
+            let _ = write!(
+                shown,
+                "\n{} {related}",
+                locale.text("See also:", "См. также:")
+            );
+            return shown;
         }
         if let Some(category) = category_match(query, locale) {
             return category_text(category, locale);
@@ -627,6 +693,11 @@ mod tests {
                     "duplicate help alias {}",
                     name
                 );
+            }
+            #[cfg(not(feature = "rug"))]
+            if entry.name == "verify_precision" {
+                assert!(evaluate(entry.example).is_err());
+                continue;
             }
             let result = evaluate(entry.example)
                 .unwrap_or_else(|error| panic!("{}: {}: {}", entry.name, entry.example, error));

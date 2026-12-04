@@ -1,0 +1,12 @@
+{
+  "scopeName": "source.kalker",
+  "patterns": [
+    { "name": "comment.line.number-sign.kalker", "match": "#.*$" },
+    { "name": "keyword.control.kalker", "match": "\\b(?:use|unit|if|otherwise|and|or|not|mod|to)\\b" },
+    { "name": "constant.language.kalker", "match": "\\b(?:true|false|pi|tau|phi|e|i|ans)\\b|[πϕτ]" },
+    { "name": "constant.numeric.kalker", "match": "(?<![\\p{L}\\p{N}_])(?:0[xX][\\da-fA-F]+|0[bB][01]+|0[oO][0-7]+|(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?)(?:_\\d+)?" },
+    { "name": "entity.name.function.kalker", "match": "[\\p{L}_][\\p{L}\\p{N}_']*(?=\\s*\\()" },
+    { "name": "keyword.operator.kalker", "match": "[-+*/^=!<>%×÷≤≥≠]+" },
+    { "name": "string.quoted.double.kalker", "match": "\"[^\"\\r\\n]*\"" }
+  ]
+}

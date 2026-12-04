@@ -814,6 +814,71 @@ fn analyse_fn(
     identifier: Identifier,
     arguments: Vec<Expr>,
 ) -> Result<Expr, KalkError> {
+    let bindings = crate::numerical::extensions::bindings(&identifier.full_name);
+    if !bindings.is_empty() {
+        let saved_in_equation = context.in_equation;
+        context.in_equation = false;
+        let result = (|| {
+            let mapped = bindings
+                .iter()
+                .filter_map(|&(body, parameter)| {
+                    let Expr::Var(id) = arguments.get(parameter)? else {
+                        return None;
+                    };
+                    if crate::prelude::is_constant(&id.full_name)
+                        || matches!(id.full_name.as_str(), "i" | "ans")
+                    {
+                        return None;
+                    }
+                    let alias = format!(
+                        "$extension.{}.{}.{}",
+                        context.local_variables.len(),
+                        parameter,
+                        id.full_name
+                    );
+                    Some((body, parameter, id.full_name.clone(), alias))
+                })
+                .collect::<Vec<_>>();
+            for (i, (body, _, bind, _)) in mapped.iter().enumerate() {
+                if mapped[i + 1..]
+                    .iter()
+                    .any(|(b, _, name, _)| b == body && name == bind)
+                {
+                    return Err(KalkError::EvaluationError(
+                        "Local binder names must differ".into(),
+                    ));
+                }
+            }
+            let mut args = Vec::new();
+            for (position, argument) in arguments.into_iter().enumerate() {
+                if bindings.iter().any(|&(_, parameter)| parameter == position) {
+                    if let Some((_, _, _, alias)) = mapped
+                        .iter()
+                        .find(|(_, parameter, _, _)| *parameter == position)
+                    {
+                        args.push(Expr::Var(Identifier::from_full_name(alias)));
+                    } else {
+                        // A non-variable or reserved name must not become a runtime binding.
+                        args.push(Expr::Boolean(false));
+                    }
+                } else {
+                    let before = context.local_variables.len();
+                    for (_, _, name, alias) in
+                        mapped.iter().filter(|(body, _, _, _)| *body == position)
+                    {
+                        context.local_variables.push((name.clone(), alias.clone()));
+                    }
+                    let analysed = analyse_expr(context, argument);
+                    context.local_variables.truncate(before);
+                    args.push(analysed?);
+                }
+            }
+            Ok(Expr::FnCall(identifier, args))
+        })();
+        context.in_equation = saved_in_equation;
+        return result;
+    }
+
     if matches!(
         identifier.full_name.as_str(),
         "roots" | "rootcheck" | "integratecheck"

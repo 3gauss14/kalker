@@ -45,6 +45,7 @@ pub struct Context<'a> {
     max_recursion_depth: u32,
     equation_variable: Option<String>,
     equation_system_vars: Option<Vec<String>>,
+    pub(crate) trace: Option<(String, String)>,
 }
 
 impl<'a> Context<'a> {
@@ -71,6 +72,7 @@ impl<'a> Context<'a> {
             max_recursion_depth: DEFAULT_MAX_RECURSION_DEPTH,
             equation_variable: None,
             equation_system_vars: None,
+            trace: None,
         }
     }
 
@@ -86,7 +88,6 @@ impl<'a> Context<'a> {
         self
     }
 
-    #[cfg(test)]
     #[cfg(test)]
     pub fn interpret(
         &mut self,
@@ -104,6 +105,7 @@ impl<'a> Context<'a> {
             self.is_approximation = false;
             self.equation_variable = None;
             self.equation_system_vars = None;
+            self.trace = None;
 
             let plan = plans.get(i).and_then(Option::as_ref);
             let rational = if let (Stmt::Expr(_), Some(plan)) = (stmt, plan) {
@@ -115,7 +117,14 @@ impl<'a> Context<'a> {
             let precision = self.precision;
             #[cfg(not(feature = "rug"))]
             let precision = 53;
-            let num = if let Some(value) = rational
+            let passed_exact = if let (Stmt::Expr(_), Some(plan)) = (stmt, plan) {
+                plan.evaluate_comparison(self.symbol_table)?
+            } else {
+                None
+            };
+            let num = if let Some(truth) = passed_exact {
+                KalkValue::Boolean(truth)
+            } else if let Some(value) = rational
                 .as_ref()
                 .and_then(|q| crate::exact::numeric_value(q, precision))
             {
@@ -155,13 +164,15 @@ impl<'a> Context<'a> {
                         } else {
                             None
                         };
-                        return Ok(Some(CalculationResult::new(
+                        let mut result = CalculationResult::new(
                             num,
                             10,
                             self.is_approximation,
                             eq_var,
                             vars.clone(),
-                        )));
+                        );
+                        result.set_trace(self.trace.take());
+                        return Ok(Some(result));
                     }
                     let mut result = CalculationResult::new(
                         num,
@@ -174,6 +185,7 @@ impl<'a> Context<'a> {
                         },
                         vec![],
                     );
+                    result.set_trace(self.trace.take());
                     if let Some(q) = &rational {
                         result.set_exact_rational(q);
                     }
@@ -499,6 +511,78 @@ fn eval_group_expr(
     eval_expr(context, expr, unit)
 }
 
+// Numerical agreement at a higher working precision is a diagnostic only.
+fn verify_precision(context: &mut Context, expressions: &[Expr]) -> Result<KalkValue, KalkError> {
+    if expressions.len() != 1 {
+        return Err(KalkError::IncorrectAmountOfArguments(
+            1,
+            "verify_precision".into(),
+            expressions.len(),
+        ));
+    }
+    #[cfg(not(feature = "rug"))]
+    {
+        let _ = context;
+        Err(KalkError::EvaluationError(
+            "Precision comparison requires the adjustable-precision desktop backend".into(),
+        ))
+    }
+    #[cfg(feature = "rug")]
+    {
+        if context.precision >= 16_384 {
+            return Err(KalkError::EvaluationError(
+                "Precision comparison requires working precision below 16384 bits".into(),
+            ));
+        }
+        let high = context.precision.saturating_mul(2).min(16_384);
+        let sample = |precision| {
+            let mut symbols = context.symbol_table.clone();
+            let mut child = Context::new(&mut symbols, &context.angle_unit, precision, {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    context.timeout
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    None
+                }
+            })
+            .set_max_recursion_depth(context.max_recursion_depth);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                child.start_time = context.start_time;
+                child.interrupt_check = context.interrupt_check;
+            }
+            child.recursion_depth = context.recursion_depth;
+            eval_expr(&mut child, &expressions[0], None)
+        };
+        let first = sample(context.precision)?;
+        let second = sample(high)?;
+        use KalkValue::Number;
+        let (Number(a, b, u), Number(c, d, v)) = (&first, &second) else {
+            return Err(KalkError::EvaluationError(
+                "Precision comparison requires a scalar result".into(),
+            ));
+        };
+        if u != v || !first.is_finite() || !second.is_finite() {
+            return Err(KalkError::EvaluationError(
+                "Precision comparison requires finite results with matching units".into(),
+            ));
+        }
+        let distance = Number(
+            (c.clone() - a).hypot(&(d.clone() - b)),
+            crate::float!(0),
+            u.clone(),
+        );
+        Ok(KalkValue::Vector(vec![
+            first,
+            second,
+            distance,
+            KalkValue::from(high as i64),
+        ]))
+    }
+}
+
 pub(crate) fn eval_fn_call_expr(
     context: &mut Context,
     identifier: &Identifier,
@@ -513,6 +597,11 @@ pub(crate) fn eval_fn_call_expr(
         context.is_approximation = true;
     }
 
+    if numerical::extensions::supports(&identifier.full_name) {
+        context.is_approximation = true;
+        return numerical::extensions::call(context, &identifier.full_name, expressions);
+    }
+
     if let Some(builtin) = prelude::everyday::lookup(&identifier.full_name) {
         let n = builtin.arity();
         if expressions.len() != n {
@@ -522,6 +611,30 @@ pub(crate) fn eval_fn_call_expr(
                 expressions.len(),
             ));
         }
+        context.is_approximation |= matches!(
+            identifier.full_name.as_str(),
+            "lu" | "qr"
+                | "cholesky"
+                | "svd"
+                | "pinv"
+                | "charpoly"
+                | "matnorms"
+                | "matcond"
+                | "leastsq"
+                | "linsolve_method"
+                | "eigencheck"
+                | "eigh"
+                | "sparsemv"
+                | "tridisolve"
+                | "linregress"
+                | "polyroots"
+                | "normal_pdf"
+                | "normal_cdf"
+                | "normal_quantile"
+                | "binomial_pmf"
+                | "binomial_cdf"
+                | "seeded_uniform"
+        );
         return builtin.call(|index| eval_expr(context, &expressions[index], None));
     }
 
@@ -560,6 +673,10 @@ pub(crate) fn eval_fn_call_expr(
                 "rootcheck" => numerical::root_check(context, expressions),
                 _ => numerical::integrate_check(context, expressions),
             };
+        }
+        "verify_precision" => {
+            context.is_approximation = true;
+            return verify_precision(context, expressions);
         }
         "assert" => {
             if expressions.len() != 1 {
