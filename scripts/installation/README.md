@@ -92,4 +92,12 @@ target platform. There are no claimed third-party registrations:
 - **WinGet**: validate the generated manifest locally with `winget validate --manifest <file>`; use the official registry review process if publishing later.
 - **Scoop**: use the generated JSON as a local manifest, or add it to your own bucket after verification.
 - **Homebrew**: place the generated Ruby formula in your own tap and test on Apple Silicon before publishing. The included macOS build targets arm64.
-- **Linux**: after verifying the release binary, use `install -m 755 kalker-linux ~/.local/bin/kalker` (create the directory first) or package the verified artifact for your existing distribution. Do not replace a package-manager-owned binary manually.
+- **Debian / Ubuntu (amd64)**: create a local package from a verified `kalker-linux`:
+  `bash scripts/installation/build-deb.sh ./kalker-linux 2.2.3 ./kalker-toolkit_2.2.3_amd64.deb`.
+  Inspect it with `dpkg-deb --info ./kalker-toolkit_2.2.3_amd64.deb` and install with
+  `sudo apt install ./kalker-toolkit_2.2.3_amd64.deb`. The command is
+  `kalker-toolkit`, so it does not replace an existing `kalker`. The package
+  declares the glibc version required by the supplied binary; no public APT
+  repository or package signature is provided. For another Linux distribution,
+  install the verified binary in a user-owned directory without replacing a
+  package-manager-owned binary.
