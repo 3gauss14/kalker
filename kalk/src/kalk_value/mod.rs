@@ -297,11 +297,31 @@ impl KalkValue {
     }
 
     pub fn to_string_big(&self) -> String {
-        if let KalkValue::Number(real, imaginary, _) = self {
-            let b = imaginary_text(imaginary, rounding::trim_zeroes(&imaginary.to_string()));
-            complex_text(real, imaginary, rounding::trim_zeroes(&real.to_string()), b)
-        } else {
-            self.to_string()
+        match self {
+            KalkValue::Number(real, imaginary, _) => {
+                let b = imaginary_text(imaginary, rounding::trim_zeroes(&imaginary.to_string()));
+                complex_text(real, imaginary, rounding::trim_zeroes(&real.to_string()), b)
+            }
+            KalkValue::Boolean(value) => value.to_string(),
+            KalkValue::Vector(values) => format!(
+                "({})",
+                values
+                    .iter()
+                    .map(Self::to_string_big)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            KalkValue::Matrix(rows) => format!(
+                "[{}]",
+                rows.iter()
+                    .map(|row| row
+                        .iter()
+                        .map(Self::to_string_big)
+                        .collect::<Vec<_>>()
+                        .join(", "))
+                    .collect::<Vec<_>>()
+                    .join("\n ")
+            ),
         }
     }
 

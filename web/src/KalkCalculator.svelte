@@ -122,17 +122,15 @@
         outputLines = [...outputLines, submitted];
         let output: OutputLine | undefined;
         const radix = baseCommand(input);
-        if (command === "help") {
-            output = { text: "Link to usage guide", kind: "help" };
-        } else if (radix === null) {
-            output = { text: "Invalid base. Use an integer between 2 and 49.", kind: "error" };
+        if (radix === null) {
+            output = { text: "Invalid base. Use an integer between 2 and 36.", kind: "error" };
         } else if (radix !== undefined) {
             currentBase = radix;
         } else {
             busy = true;
             try {
                 const text: string | undefined = await engine.evaluate(input, currentBase);
-                if (text !== undefined) output = { text, kind: "result" };
+                if (text !== undefined) output = { text, kind: /^(?::?help)(?:\s|$)/u.test(command) ? "help" : "result" };
             } catch (error) {
                 output = { text: error instanceof Error ? error.message : String(error), kind: "error" };
             } finally {
@@ -201,6 +199,11 @@
 </script>
 
 <div class="calculator">
+    <p class="precision-note">
+        Web and mobile: 64-bit floats (about 15–16 significant digits).
+        The desktop CLI supports adjustable precision, but some special functions use
+        double precision on all platforms.
+    </p>
     <section class="output" bind:this={outputElement}>
         <slot />
         {#each outputLines as line}
@@ -209,8 +212,7 @@
                     <span style="color: {promptcolor}">&gt;&gt; </span>
                 {/if}
                 {#if line.kind === "help"}
-                    <a style="color: {linkcolor}" href="https://kalker.xyz/#usage"
-                       target="_blank" rel="noopener noreferrer">{line.text}</a>
+                    <span class="value" style="color: {linkcolor}">{line.text}</span>
                 {:else if line.kind === "error"}
                     <span class="value" style="color: {errorcolor}">{line.text}</span>
                 {:else}
@@ -358,6 +360,12 @@
             &:focus {
                 outline: none;
             }
+        }
+
+        .precision-note {
+            margin: 0;
+            padding: 6px 10px 0;
+            font-size: 0.8em;
         }
 
         .calculation-status {

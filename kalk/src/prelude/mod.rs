@@ -13,7 +13,7 @@ mod everyday_stats;
 mod everyday_vectors;
 mod integer_math;
 mod lambert_erf;
-mod matrix_methods;
+pub(crate) mod matrix_methods;
 mod poly_beta_gamma;
 mod zeta;
 mod zeta_zeros;
@@ -112,6 +112,10 @@ lazy_static! {
         m.insert("partition", (UnaryFuncInfo(partition, Other), ""));
         m.insert("rref", (UnaryFuncInfo(rref, Other), ""));
         m.insert("rref_steps", (UnaryFuncInfo(rref_steps, Other), ""));
+        m.insert(
+            "rref_ops",
+            (UnaryFuncInfo(matrix_methods::rref_ops, Other), ""),
+        );
         m.insert("orthogonalize", (UnaryFuncInfo(orthogonalize, Other), ""));
         m.insert("trace", (UnaryFuncInfo(trace, Other), ""));
         m.insert("det", (UnaryFuncInfo(determinant, Other), ""));
@@ -121,6 +125,10 @@ lazy_static! {
     pub static ref BINARY_FUNCS: HashMap<&'static str, (BinaryFuncInfo, &'static str)> = {
         let mut m = HashMap::new();
         m.insert("append", (BinaryFuncInfo(append, Other), ""));
+        m.insert(
+            "linsolve_info",
+            (BinaryFuncInfo(matrix_methods::linsolve_info, Other), ""),
+        );
         m.insert("bitand", (BinaryFuncInfo(bitand, Other), ""));
         m.insert("bitor", (BinaryFuncInfo(bitor, Other), ""));
         m.insert("bitxor", (BinaryFuncInfo(bitxor, Other), ""));
@@ -221,7 +229,16 @@ pub fn is_prelude_func(identifier: &str) -> bool {
         || identifier == "integrate"
         || identifier == "integral"
         || identifier == "∫"
-        || matches!(identifier, "gaussquad" | "contourint")
+        || matches!(
+            identifier,
+            "gaussquad"
+                | "contourint"
+                | "assert"
+                | "linresidual"
+                | "roots"
+                | "rootcheck"
+                | "integratecheck"
+        )
         || everyday::lookup(identifier).is_some()
         || UNARY_FUNCS.contains_key(identifier)
         || BINARY_FUNCS.contains_key(identifier)

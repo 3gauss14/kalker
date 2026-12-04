@@ -1,0 +1,6 @@
+# A reproducible calculation; run with kalker --run examples/linear-system.kalker.
+a = [1,1; 1,-1];
+b = (3,1);
+x = linsolve(a,b);
+assert(linresidual(a,x,b) < 10^(-12));
+x

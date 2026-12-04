@@ -814,6 +814,59 @@ fn analyse_fn(
     identifier: Identifier,
     arguments: Vec<Expr>,
 ) -> Result<Expr, KalkError> {
+    if matches!(
+        identifier.full_name.as_str(),
+        "roots" | "rootcheck" | "integratecheck"
+    ) {
+        let integral = identifier.full_name == "integratecheck";
+        let (body, binder) = if integral { (2, 3) } else { (0, 1) };
+        let name = match arguments.get(binder) {
+            Some(Expr::Var(id)) if integral => id.full_name.strip_prefix('d'),
+            Some(Expr::Var(id)) => Some(id.full_name.as_str()),
+            _ => None,
+        }
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+        let binding = name
+            .as_ref()
+            .map(|name| format!("$diagnostic.{}.{}", context.local_variables.len(), name));
+        let old_eq = context.in_equation;
+        context.in_equation = false;
+        let result = (|| {
+            let mut args = Vec::new();
+            for (index, expression) in arguments.into_iter().enumerate() {
+                if index == body {
+                    if let (Some(name), Some(binding)) = (&name, &binding) {
+                        context
+                            .local_variables
+                            .push((name.clone(), binding.clone()));
+                        let result = analyse_expr(context, expression);
+                        context.local_variables.pop();
+                        args.push(result?);
+                        continue;
+                    }
+                }
+                if index == binder {
+                    if let Some(binding) = &binding {
+                        let binder_name = if integral {
+                            format!("d{binding}")
+                        } else {
+                            binding.clone()
+                        };
+                        args.push(Expr::Var(Identifier::from_full_name(&binder_name)));
+                    } else {
+                        args.push(expression);
+                    }
+                } else {
+                    args.push(analyse_expr(context, expression)?);
+                }
+            }
+            Ok(Expr::FnCall(identifier, args))
+        })();
+        context.in_equation = old_eq;
+        return result;
+    }
+
     if interpreter::quadrature_variable(&identifier.full_name, 0).is_some() {
         let saved_in_equation = context.in_equation;
         context.in_equation = false;
@@ -852,6 +905,10 @@ fn analyse_fn(
     let previous_equation = context.in_equation;
     let previous_conditional = context.in_conditional;
     context.in_integral |= is_integral;
+    if identifier.full_name == "assert" {
+        context.in_conditional = true;
+        context.in_equation = false;
+    }
     if is_integral || is_sum_prod {
         context.in_equation = false;
     }

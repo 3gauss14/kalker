@@ -81,26 +81,68 @@ fn magnitude_cmp(a: &KalkFloat, b: &KalkFloat) -> std::cmp::Ordering {
         .expect("validated finite matrix entry")
 }
 
-fn snapshot(a: &Matrix, trace: &mut Option<Vec<KalkValue>>) -> Result<(), KalkError> {
-    if let Some(steps) = trace {
-        let cells = a.len().saturating_mul(a[0].len());
-        if cells.saturating_mul(steps.len() + 1) > TRACE_CELL_LIMIT {
+struct Trace {
+    frames: Vec<KalkValue>,
+    operations: bool,
+}
+
+impl Trace {
+    fn new(operations: bool) -> Self {
+        Self {
+            frames: Vec::new(),
+            operations,
+        }
+    }
+}
+
+fn snapshot(
+    a: &Matrix,
+    trace: &mut Option<Trace>,
+    code: i32,
+    target: usize,
+    source: usize,
+    factor: Option<&KalkFloat>,
+) -> Result<(), KalkError> {
+    if let Some(trace) = trace {
+        let cells = a
+            .len()
+            .saturating_mul(a[0].len())
+            .saturating_add(if trace.operations { 4 } else { 0 });
+        if cells.saturating_mul(trace.frames.len() + 1) > TRACE_CELL_LIMIT {
             return Err(failure("row-operation trace too large; use rref instead"));
         }
-        steps.push(matrix_value(a));
+        let matrix = matrix_value(a);
+        trace.frames.push(if trace.operations {
+            KalkValue::Vector(vec![
+                KalkValue::from(code),
+                KalkValue::from(target as f64),
+                KalkValue::from(source as f64),
+                number(factor.cloned().unwrap_or_else(|| float!(0))),
+                matrix,
+            ])
+        } else {
+            matrix
+        });
     }
     Ok(())
+}
+
+struct Reduction {
+    rows: Matrix,
+    pivots: Vec<usize>,
+    pivot_score: KalkFloat,
 }
 
 fn reduce(
     mut a: Matrix,
     columns: usize,
-    trace: &mut Option<Vec<KalkValue>>,
+    trace: &mut Option<Trace>,
     track_rhs_scale: bool,
-) -> Result<(Matrix, Vec<usize>), KalkError> {
-    snapshot(&a, trace)?;
+) -> Result<Reduction, KalkError> {
+    snapshot(&a, trace, 0, 0, 0, None)?;
     let rows = a.len();
     let tol = tolerance(&a, columns);
+    let mut largest = float!(0);
     let thresholds = (0..columns)
         .map(|col| {
             let maximum = a
@@ -108,11 +150,16 @@ fn reduce(
                 .map(|row| &row[col])
                 .max_by(|a, b| magnitude_cmp(a, b))
                 .expect("non-empty matrix");
-            maximum.clone().abs() * &tol
+            let absolute = maximum.clone().abs();
+            if absolute > largest {
+                largest = absolute.clone();
+            }
+            absolute * &tol
         })
         .collect::<Vec<_>>();
     let mut pivot_row = 0;
     let mut pivots = Vec::new();
+    let mut smallest: Option<KalkFloat> = None;
     for (col, threshold) in thresholds.iter().enumerate() {
         if pivot_row == rows {
             break;
@@ -133,15 +180,22 @@ fn reduce(
                 }
             }
             if cleaned {
-                snapshot(&a, trace)?;
+                snapshot(&a, trace, 4, 0, 0, None)?;
             }
             continue;
         }
         if best != pivot_row {
             a.swap(best, pivot_row);
-            snapshot(&a, trace)?;
+            snapshot(&a, trace, 1, pivot_row + 1, best + 1, None)?;
         }
         let pivot = a[pivot_row][col].clone();
+        let abs_pivot = pivot.clone().abs();
+        if smallest
+            .as_ref()
+            .map_or(true, |current| &abs_pivot < current)
+        {
+            smallest = Some(abs_pivot);
+        }
         if pivot != 1.0 {
             for (col, entry) in a[pivot_row].iter_mut().enumerate() {
                 let divisor = if track_rhs_scale && col == columns + 1 {
@@ -155,7 +209,7 @@ fn reduce(
                 }
             }
             a[pivot_row][col] = float!(1);
-            snapshot(&a, trace)?;
+            snapshot(&a, trace, 2, pivot_row + 1, 0, Some(&pivot))?;
         }
         let normalized_pivot = a[pivot_row].clone();
         for row in 0..rows {
@@ -175,7 +229,7 @@ fn reduce(
                 }
             }
             a[row][col] = float!(0);
-            snapshot(&a, trace)?;
+            snapshot(&a, trace, 3, row + 1, pivot_row + 1, Some(&factor))?;
         }
         pivots.push(col);
         pivot_row += 1;
@@ -192,35 +246,55 @@ fn reduce(
         }
     }
     if cleaned {
-        snapshot(&a, trace)?;
+        snapshot(&a, trace, 4, 0, 0, None)?;
     }
-    Ok((a, pivots))
+    let pivot_score = match smallest {
+        Some(minimum) if minimum < largest => minimum / largest,
+        Some(_) => float!(1),
+        None => float!(0),
+    };
+    Ok(Reduction {
+        rows: a,
+        pivots,
+        pivot_score,
+    })
 }
 
 /// Reduced row echelon form of a finite, real, unitless matrix.
 pub fn rref(x: KalkValue) -> Result<KalkValue, KalkError> {
     let a = real_matrix_or_row(x)?;
     let columns = a[0].len();
-    let (a, _) = reduce(a, columns, &mut None, false)?;
-    Ok(matrix_value(&a))
+    let reduction = reduce(a, columns, &mut None, false)?;
+    Ok(matrix_value(&reduction.rows))
 }
 
 /// The original matrix, then one snapshot per row operation or numerical
 /// cleanup. The last snapshot is the result returned by rref.
 pub fn rref_steps(x: KalkValue) -> Result<KalkValue, KalkError> {
-    let mut trace = Some(Vec::new());
+    trace_rref(x, false)
+}
+
+/// RREF trace as (code, target row, source row, factor, resulting matrix).
+/// Codes: 0 initial, 1 swap, 2 divide, 3 subtract factor × source,
+/// 4 numerical cleanup. Row indices are one-based; 0 means not applicable.
+pub fn rref_ops(x: KalkValue) -> Result<KalkValue, KalkError> {
+    trace_rref(x, true)
+}
+
+fn trace_rref(x: KalkValue, operations: bool) -> Result<KalkValue, KalkError> {
     let a = real_matrix_or_row(x)?;
     let columns = a[0].len();
+    let mut trace = Some(Trace::new(operations));
     reduce(a, columns, &mut trace, false)?;
-    Ok(KalkValue::Vector(trace.unwrap_or_default()))
+    Ok(KalkValue::Vector(trace.expect("trace requested").frames))
 }
 
 /// Numerical rank under the same pivot tolerance as rref.
 pub fn rank(x: KalkValue) -> Result<KalkValue, KalkError> {
     let a = real_matrix_or_row(x)?;
     let columns = a[0].len();
-    let (_, pivots) = reduce(a, columns, &mut None, false)?;
-    Ok(KalkValue::from(pivots.len() as f64))
+    let reduction = reduce(a, columns, &mut None, false)?;
+    Ok(KalkValue::from(reduction.pivots.len() as f64))
 }
 
 fn checked_index(x: KalkValue, maximum: usize) -> Result<usize, KalkError> {
@@ -255,7 +329,9 @@ pub fn inv(x: KalkValue) -> Result<KalkValue, KalkError> {
     for (i, row) in a.iter_mut().enumerate() {
         row.extend(identity_row(i, n));
     }
-    let (a, pivots) = reduce(a, n, &mut None, false)?;
+    let Reduction {
+        rows: a, pivots, ..
+    } = reduce(a, n, &mut None, false)?;
     if pivots.len() != n {
         return Err(failure("matrix is singular at the current precision"));
     }
@@ -266,81 +342,208 @@ pub fn inv(x: KalkValue) -> Result<KalkValue, KalkError> {
     Ok(matrix_value(&result))
 }
 
-fn vector_value(x: Vec<KalkFloat>) -> KalkValue {
-    KalkValue::Vector(
-        x.into_iter()
-            .map(|value| KalkValue::Number(value, float!(0), None))
-            .collect(),
-    )
+fn number(value: KalkFloat) -> KalkValue {
+    KalkValue::Number(value, float!(0), None)
 }
 
-/// Solve Ax = b. Returns x for a unique solution, or (x0, N) with
-/// x = x0 + N t for arbitrary parameters t if the system is underdetermined.
-pub fn linsolve(x: KalkValue, b: KalkValue) -> Result<KalkValue, KalkError> {
-    let mut a = real_matrix_or_row(x)?;
-    let columns = a[0].len();
-    let rhs = match b {
+fn vector_value(x: Vec<KalkFloat>) -> KalkValue {
+    KalkValue::Vector(x.into_iter().map(number).collect())
+}
+
+fn system_vector(x: KalkValue, expected: usize, label: &str) -> Result<Vec<KalkFloat>, KalkError> {
+    let values = match x {
         KalkValue::Vector(values) => values
             .into_iter()
             .map(real_entry)
             .collect::<Result<Vec<_>, _>>()?,
         matrix @ KalkValue::Matrix(_) => {
-            let b = real_matrix(matrix)?;
-            if b[0].len() != 1 {
-                return Err(failure(
-                    "right-hand side must be a vector or one-column matrix",
-                ));
+            let matrix = real_matrix(matrix)?;
+            if matrix[0].len() != 1 {
+                return Err(failure(&format!(
+                    "{label} must be a vector or one-column matrix"
+                )));
             }
-            b.into_iter()
-                .map(|row| row.into_iter().next().expect("non-empty row"))
-                .collect()
+            matrix.into_iter().map(|mut row| row.remove(0)).collect()
         }
         _ => {
-            return Err(failure(
-                "right-hand side must be a vector or one-column matrix",
-            ))
+            return Err(failure(&format!(
+                "{label} must be a vector or one-column matrix"
+            )))
         }
     };
-    if rhs.len() != a.len() {
-        return Err(failure(
-            "right-hand side length must equal the number of rows of A",
-        ));
+    if values.len() != expected {
+        return Err(failure(&format!(
+            "{label} length must equal {expected} for this matrix"
+        )));
     }
+    Ok(values)
+}
+
+struct LinearSolution {
+    particular: Vec<KalkFloat>,
+    basis: Option<Matrix>,
+}
+
+impl LinearSolution {
+    fn value(self) -> KalkValue {
+        let particular = vector_value(self.particular);
+        match self.basis {
+            Some(basis) => KalkValue::Vector(vec![particular, matrix_value(&basis)]),
+            None => particular,
+        }
+    }
+}
+
+struct LinearReport {
+    solution: Option<LinearSolution>,
+    ill: bool,
+    pivot_score: KalkFloat,
+}
+
+fn solve(mut a: Matrix, rhs: &[KalkFloat]) -> Result<LinearReport, KalkError> {
+    let columns = a[0].len();
+    let rows = a.len();
     let tol = tolerance(&a, columns);
     for (row, value) in a.iter_mut().zip(rhs) {
-        // Propagate the sum of magnitudes through the same row operations
-        // to bound local cancellation without borrowing unrelated row scales.
+        // Propagate a local error bound through row operations; applying
+        // tolerance first avoids overflow in the unscaled magnitude sum.
         row.push(value.clone());
-        row.push(value.abs());
+        row.push(value.clone().abs() * &tol);
     }
-    let (a, pivots) = reduce(a, columns, &mut None, true)?;
+    let Reduction {
+        rows: a,
+        pivots,
+        pivot_score,
+    } = reduce(a, columns, &mut None, true)?;
+    let ill = pivots.len() < rows.min(columns) || pivot_score <= 1e-8 || pivot_score <= tol.sqrt();
     if a[pivots.len()..]
         .iter()
-        .any(|row| row[columns].clone().abs() > row[columns + 1].clone() * &tol)
+        .any(|row| row[columns].clone().abs() > row[columns + 1])
     {
-        return Err(failure("linear system is inconsistent (no solutions)"));
+        return Ok(LinearReport {
+            solution: None,
+            ill,
+            pivot_score,
+        });
     }
-
     let mut particular = vec![float!(0); columns];
     for (row, &column) in pivots.iter().enumerate() {
         particular[column] = a[row][columns].clone();
     }
-    let particular = vector_value(particular);
-    if pivots.len() == columns {
-        return Ok(particular);
-    }
+    let basis = if pivots.len() == columns {
+        None
+    } else {
+        let free = (0..columns)
+            .filter(|col| pivots.binary_search(col).is_err())
+            .collect::<Vec<_>>();
+        let mut basis = vec![vec![float!(0); free.len()]; columns];
+        for (j, &column) in free.iter().enumerate() {
+            basis[column][j] = float!(1);
+            for (row, &pivot) in pivots.iter().enumerate() {
+                basis[pivot][j] = -a[row][column].clone();
+            }
+        }
+        Some(basis)
+    };
+    Ok(LinearReport {
+        solution: Some(LinearSolution { particular, basis }),
+        ill,
+        pivot_score,
+    })
+}
 
-    let free = (0..columns)
-        .filter(|col| pivots.binary_search(col).is_err())
-        .collect::<Vec<_>>();
-    let mut basis = vec![vec![float!(0); free.len()]; columns];
-    for (j, &column) in free.iter().enumerate() {
-        basis[column][j] = float!(1);
-        for (row, &pivot) in pivots.iter().enumerate() {
-            basis[pivot][j] = -a[row][column].clone();
+fn residual_norm(a: &Matrix, x: &[KalkFloat], b: &[KalkFloat]) -> Result<KalkFloat, KalkError> {
+    let mut norm = float!(0);
+    for (row, rhs) in a.iter().zip(b) {
+        let mut difference = -rhs.clone();
+        for (coefficient, component) in row.iter().zip(x) {
+            #[cfg(feature = "rug")]
+            {
+                difference = coefficient.clone().mul_add(component, &difference);
+            }
+            #[cfg(not(feature = "rug"))]
+            {
+                difference = coefficient.mul_add(*component, difference);
+            }
+        }
+        #[cfg(feature = "rug")]
+        {
+            norm = norm.hypot(&difference);
+        }
+        #[cfg(not(feature = "rug"))]
+        {
+            norm = norm.hypot(difference);
+        }
+        if !norm.is_finite() {
+            return Err(failure(
+                "non-finite intermediate while computing the residual",
+            ));
         }
     }
-    Ok(KalkValue::Vector(vec![particular, matrix_value(&basis)]))
+    Ok(norm)
+}
+
+/// Solve Ax = b. Returns x for a unique solution, or (x0, N) with
+/// x = x0 + N t for arbitrary parameters t if the system is underdetermined.
+pub fn linsolve(x: KalkValue, b: KalkValue) -> Result<KalkValue, KalkError> {
+    let a = real_matrix_or_row(x)?;
+    let rhs = system_vector(b, a.len(), "right-hand side")?;
+    solve(a, &rhs)?
+        .solution
+        .map(LinearSolution::value)
+        .ok_or_else(|| failure("linear system is inconsistent (no solutions)"))
+}
+
+/// Absolute Euclidean residual ||Ax-b||₂ for a specified solution candidate.
+pub fn linresidual(a: KalkValue, x: KalkValue, b: KalkValue) -> Result<KalkValue, KalkError> {
+    let a = real_matrix_or_row(a)?;
+    let x = system_vector(x, a[0].len(), "candidate solution")?;
+    let b = system_vector(b, a.len(), "right-hand side")?;
+    residual_norm(&a, &x, &b).map(number)
+}
+
+/// (status, solution, residual, ill-conditioned, pivot score)
+/// status: 1 unique, 0 inconsistent, 2 infinite, -1 numerical failure.
+/// Unavailable fields are empty vectors. For infinite solutions the residual
+/// is for the particular solution x0. A small residual does not certify
+/// a small error in the solution. A rank-deficient or small-pivot system
+/// sets the warning flag; the pivot score is not a condition number.
+pub fn linsolve_info(x: KalkValue, b: KalkValue) -> Result<KalkValue, KalkError> {
+    let a = real_matrix_or_row(x)?;
+    let rhs = system_vector(b, a.len(), "right-hand side")?;
+    let missing = || KalkValue::Vector(vec![]);
+    let numeric_failure = || {
+        KalkValue::Vector(vec![
+            KalkValue::from(-1),
+            missing(),
+            missing(),
+            missing(),
+            missing(),
+        ])
+    };
+    let Ok(report) = solve(a.clone(), &rhs) else {
+        return Ok(numeric_failure());
+    };
+    let (status, solution, residual) = match report.solution {
+        None => (0, missing(), missing()),
+        Some(solution) => {
+            let Ok(residual) = residual_norm(&a, &solution.particular, &rhs) else {
+                return Ok(numeric_failure());
+            };
+            (
+                if solution.basis.is_some() { 2 } else { 1 },
+                solution.value(),
+                number(residual),
+            )
+        }
+    };
+    Ok(KalkValue::Vector(vec![
+        KalkValue::from(status),
+        solution,
+        residual,
+        KalkValue::Boolean(report.ill),
+        number(report.pivot_score),
+    ]))
 }
 
 /// Determinant of the submatrix obtained by deleting row i and column j.
@@ -619,5 +822,101 @@ mod tests {
             )]])),
             Err(KalkError::ExpectedReal)
         );
+    }
+    #[test]
+    fn operation_trace_matches_legacy_matrix_trace() {
+        let a = matrix(&[&[0.0, 3.0], &[2.0, 1.0]]);
+        let KalkValue::Vector(ops) = rref_ops(a.clone()).unwrap() else {
+            panic!("expected operation vector")
+        };
+        let KalkValue::Vector(frames) = rref_steps(a).unwrap() else {
+            panic!("expected snapshots")
+        };
+        assert_eq!(ops.len(), frames.len());
+        let mut reconstructed = real_matrix(frames[0].clone()).unwrap();
+        let mut kinds = Vec::new();
+        for (operation, expected) in ops.iter().zip(frames.iter()) {
+            let KalkValue::Vector(fields) = operation else {
+                panic!("expected operation tuple")
+            };
+            assert_eq!(fields.len(), 5);
+            assert_eq!(&fields[4], expected);
+            let code = fields[0].to_f64() as i32;
+            kinds.push(code);
+            let target = fields[1].to_f64() as usize;
+            let source = fields[2].to_f64() as usize;
+            let factor = fields[3].to_float();
+            match code {
+                0 => assert_eq!((target, source), (0, 0)),
+                1 => reconstructed.swap(target - 1, source - 1),
+                2 => {
+                    for entry in &mut reconstructed[target - 1] {
+                        *entry = entry.clone() / &factor;
+                    }
+                }
+                3 => {
+                    let source = reconstructed[source - 1].clone();
+                    for (entry, source_entry) in reconstructed[target - 1].iter_mut().zip(source) {
+                        *entry = entry.clone() - factor.clone() * source_entry;
+                    }
+                }
+                _ => panic!("test matrix should need no tolerance cleanups"),
+            }
+            assert_eq!(matrix_value(&reconstructed), *expected);
+        }
+        assert_eq!(kinds, vec![0, 1, 2, 2, 3]);
+    }
+
+    fn info(a: KalkValue, b: KalkValue) -> Vec<KalkValue> {
+        let KalkValue::Vector(fields) = linsolve_info(a, b).unwrap() else {
+            panic!("expected info tuple")
+        };
+        assert_eq!(fields.len(), 5);
+        fields
+    }
+
+    #[test]
+    fn solver_distinguishes_outcomes_and_reports_conditioning() {
+        let rhs = vector(&[3.0, 4.0]);
+        let result = info(matrix(&[&[1.0, 0.0], &[0.0, 1.0]]), rhs.clone());
+        assert_eq!(result[0].to_f64(), 1.0);
+        assert_eq!(result[1], rhs.clone());
+        assert_eq!(result[2].to_f64(), 0.0);
+        assert_eq!(result[3], KalkValue::Boolean(false));
+        let result = info(matrix(&[&[1e-14, 0.0], &[0.0, 1.0]]), rhs.clone());
+        assert_eq!(result[0].to_f64(), 1.0);
+        assert_eq!(result[3], KalkValue::Boolean(true));
+        let result = info(matrix(&[&[1.0, 0.0], &[0.0, 0.0]]), rhs.clone());
+        assert_eq!(result[0].to_f64(), 0.0);
+        assert_eq!(result[1], KalkValue::Vector(vec![]));
+        let result = info(matrix(&[&[1.0, 0.0], &[0.0, 0.0]]), vector(&[3.0, 0.0]));
+        assert_eq!(result[0].to_f64(), 2.0);
+        assert_eq!(result[2].to_f64(), 0.0);
+        let invalid = linsolve_info(matrix(&[&[1.0, 0.0]]), rhs);
+        assert!(invalid.is_err());
+    }
+
+    #[cfg(not(feature = "rug"))]
+    #[test]
+    fn solver_distinguishes_numeric_overflow_from_inconsistency() {
+        let a = matrix(&[&[1e-300, 0.0], &[0.0, 1.0]]);
+        let b = vector(&[1e300, 1.0]);
+        assert_eq!(info(a.clone(), b.clone())[0].to_f64(), -1.0);
+        assert!(linsolve(a, b).is_err());
+    }
+
+    #[test]
+    fn residual_is_euclidean_and_avoids_square_overflow() {
+        let a = matrix(&[&[1.0, 0.0], &[0.0, 1.0]]);
+        assert_eq!(
+            linresidual(a.clone(), vector(&[0.0, 0.0]), vector(&[3.0, 4.0]))
+                .unwrap()
+                .to_f64(),
+            5.0
+        );
+        let large = linresidual(a, vector(&[0.0, 0.0]), vector(&[3e200, 4e200]))
+            .unwrap()
+            .to_f64();
+        assert!((large / 5e200 - 1.0).abs() < 1e-14);
     }
 }

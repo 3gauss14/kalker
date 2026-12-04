@@ -5,6 +5,8 @@ mod analysis;
 pub mod ast;
 pub mod calculation_result;
 pub mod errors;
+mod exact;
+pub mod help;
 mod integration_testing;
 mod interpreter;
 mod inverter;

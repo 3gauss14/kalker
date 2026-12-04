@@ -21,5 +21,5 @@ export function baseCommand(source) {
     const match = /^base[ \t]+([0-9]+)$/u.exec(command);
     if (!match) return null;
     const radix = Number(match[1]);
-    return Number.isInteger(radix) && radix >= 2 && radix <= 49 ? radix : null;
+    return Number.isInteger(radix) && radix >= 2 && radix <= 36 ? radix : null;
 }

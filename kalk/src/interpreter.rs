@@ -37,7 +37,9 @@ pub struct Context<'a> {
     #[cfg(not(target_arch = "wasm32"))]
     timeout: Option<u128>,
     #[cfg(not(target_arch = "wasm32"))]
-    start_time: std::time::SystemTime,
+    start_time: std::time::Instant,
+    #[cfg(not(target_arch = "wasm32"))]
+    interrupt_check: Option<fn() -> bool>,
     is_approximation: bool,
     recursion_depth: u32,
     max_recursion_depth: u32,
@@ -50,7 +52,7 @@ impl<'a> Context<'a> {
         symbol_table: &'a mut SymbolTable,
         angle_unit: &str,
         #[cfg(feature = "rug")] precision: u32,
-        timeout: Option<u128>,
+        _timeout: Option<u128>,
     ) -> Self {
         Context {
             angle_unit: angle_unit.into(),
@@ -59,9 +61,11 @@ impl<'a> Context<'a> {
             precision,
             sum_variables: None,
             #[cfg(not(target_arch = "wasm32"))]
-            timeout,
+            timeout: _timeout,
             #[cfg(not(target_arch = "wasm32"))]
-            start_time: std::time::SystemTime::now(),
+            start_time: std::time::Instant::now(),
+            #[cfg(not(target_arch = "wasm32"))]
+            interrupt_check: None,
             is_approximation: false,
             recursion_depth: 0,
             max_recursion_depth: DEFAULT_MAX_RECURSION_DEPTH,
@@ -70,28 +74,72 @@ impl<'a> Context<'a> {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_interrupt_check(mut self, check: fn() -> bool) -> Self {
+        self.interrupt_check = Some(check);
+        self
+    }
+
     pub fn set_max_recursion_depth(mut self, depth: u32) -> Self {
         self.max_recursion_depth = depth;
 
         self
     }
 
+    #[cfg(test)]
+    #[cfg(test)]
     pub fn interpret(
         &mut self,
         statements: Vec<Stmt>,
+    ) -> Result<Option<CalculationResult>, KalkError> {
+        self.interpret_with_exact(statements, Vec::new())
+    }
+
+    pub(crate) fn interpret_with_exact(
+        &mut self,
+        statements: Vec<Stmt>,
+        plans: Vec<Option<std::sync::Arc<crate::exact::ExactExpr>>>,
     ) -> Result<Option<CalculationResult>, KalkError> {
         for (i, stmt) in statements.iter().enumerate() {
             self.is_approximation = false;
             self.equation_variable = None;
             self.equation_system_vars = None;
 
-            let num = eval_stmt(self, stmt)?;
+            let plan = plans.get(i).and_then(Option::as_ref);
+            let rational = if let (Stmt::Expr(_), Some(plan)) = (stmt, plan) {
+                plan.evaluate(self.symbol_table)?
+            } else {
+                None
+            };
+            #[cfg(feature = "rug")]
+            let precision = self.precision;
+            #[cfg(not(feature = "rug"))]
+            let precision = 53;
+            let num = if let Some(value) = rational
+                .as_ref()
+                .and_then(|q| crate::exact::numeric_value(q, precision))
+            {
+                eval_expr_stmt(self, &Expr::Preevaluated(value))?
+            } else {
+                eval_stmt(self, stmt)?
+            };
+            if let (Stmt::VarDecl(identifier, _), Some(plan)) = (stmt, plan) {
+                self.symbol_table
+                    .set_exact_var(&identifier.full_name, plan.clone());
+            }
 
             // Insert the last value into the `ans` variable.
             self.symbol_table.set(Stmt::VarDecl(
                 Identifier::from_full_name("ans"),
                 Box::new(Expr::Preevaluated(num.clone())),
             ));
+
+            if let Some(q) = &rational {
+                self.symbol_table.set_exact_var(
+                    "ans",
+                    std::sync::Arc::new(crate::exact::ExactExpr::Value(q.clone())),
+                );
+            }
 
             if i == statements.len() - 1 {
                 if let Stmt::Expr(expr) = stmt {
@@ -115,7 +163,7 @@ impl<'a> Context<'a> {
                             vars.clone(),
                         )));
                     }
-                    return Ok(Some(CalculationResult::new(
+                    let mut result = CalculationResult::new(
                         num,
                         10,
                         self.is_approximation,
@@ -125,7 +173,11 @@ impl<'a> Context<'a> {
                             None
                         },
                         vec![],
-                    )));
+                    );
+                    if let Some(q) = &rational {
+                        result.set_exact_rational(q);
+                    }
+                    return Ok(Some(result));
                 }
             }
         }
@@ -171,8 +223,14 @@ pub(crate) fn eval_expr(
     unit: Option<&String>,
 ) -> Result<KalkValue, KalkError> {
     #[cfg(not(target_arch = "wasm32"))]
-    if let (Ok(elapsed), Some(timeout)) = (context.start_time.elapsed(), context.timeout) {
-        if elapsed.as_millis() >= timeout {
+    {
+        if context.interrupt_check.is_some_and(|check| check()) {
+            return Err(KalkError::Interrupted);
+        }
+        if context
+            .timeout
+            .is_some_and(|timeout| context.start_time.elapsed().as_millis() >= timeout)
+        {
             return Err(KalkError::TimedOut);
         }
     }
@@ -257,6 +315,13 @@ fn eval_binary_expr(
         right = right.mul(context, left.clone())?;
     }
 
+    let dimensions = match (&left, &right) {
+        (
+            KalkValue::Vector(_) | KalkValue::Matrix(_),
+            KalkValue::Vector(_) | KalkValue::Matrix(_),
+        ) => Some((shape(&left), shape(&right))),
+        _ => None,
+    };
     let result = match op {
         TokenKind::Plus => left.add(context, right),
         TokenKind::Minus => left.sub(context, right),
@@ -275,7 +340,15 @@ fn eval_binary_expr(
         TokenKind::And => left.and(&right),
         TokenKind::Or => left.or(&right),
         _ => Ok(KalkValue::from(1f64)),
-    }?;
+    }
+    .map_err(|error| {
+        if matches!(error, KalkError::IncompatibleVectorsMatrixes) {
+            if let Some((a, b)) = dimensions {
+                return KalkError::IncompatibleDimensions(a, b);
+            }
+        }
+        error
+    })?;
 
     if unit.is_some() {
         if let KalkValue::Number(real, imaginary, _) = result {
@@ -284,6 +357,16 @@ fn eval_binary_expr(
     };
 
     Ok(result)
+}
+
+fn shape(value: &KalkValue) -> String {
+    match value {
+        KalkValue::Vector(items) => format!("vector of length {}", items.len()),
+        KalkValue::Matrix(rows) => {
+            format!("{}×{} matrix", rows.len(), rows.first().map_or(0, Vec::len))
+        }
+        _ => "scalar".into(),
+    }
 }
 
 fn eval_unary_expr(
@@ -470,6 +553,46 @@ pub(crate) fn eval_fn_call_expr(
                 }
             }
         }
+        "roots" | "rootcheck" | "integratecheck" => {
+            context.is_approximation = true;
+            return match identifier.full_name.as_str() {
+                "roots" => numerical::roots(context, expressions),
+                "rootcheck" => numerical::root_check(context, expressions),
+                _ => numerical::integrate_check(context, expressions),
+            };
+        }
+        "assert" => {
+            if expressions.len() != 1 {
+                return Err(KalkError::IncorrectAmountOfArguments(
+                    1,
+                    "assert".into(),
+                    expressions.len(),
+                ));
+            }
+            return match eval_expr(context, &expressions[0], None)? {
+                KalkValue::Boolean(true) => Ok(KalkValue::Boolean(true)),
+                KalkValue::Boolean(false) => {
+                    Err(KalkError::EvaluationError("Assertion failed.".into()))
+                }
+                _ => Err(KalkError::EvaluationError(
+                    "assert expects a Boolean condition.".into(),
+                )),
+            };
+        }
+        "linresidual" => {
+            if expressions.len() != 3 {
+                return Err(KalkError::IncorrectAmountOfArguments(
+                    3,
+                    "linresidual".into(),
+                    expressions.len(),
+                ));
+            }
+            context.is_approximation = true;
+            let matrix = eval_expr(context, &expressions[0], None)?;
+            let solution = eval_expr(context, &expressions[1], None)?;
+            let rhs = eval_expr(context, &expressions[2], None)?;
+            return prelude::matrix_methods::linresidual(matrix, solution, rhs);
+        }
         "gaussquad" => {
             context.is_approximation = true;
             return quadrature::gaussquad(context, expressions);
@@ -574,11 +697,13 @@ pub(crate) fn eval_fn_call_expr(
                 | "erfinv"
                 | "rref"
                 | "rref_steps"
+                | "linsolve_info"
+                | "rref_ops"
                 | "orthogonalize"
         );
         let takes_matrix = matches!(
             identifier.full_name.as_str(),
-            "rref" | "rref_steps" | "orthogonalize"
+            "rref" | "rref_steps" | "rref_ops" | "orthogonalize"
         );
         if result.is_err() && expressions.len() == 1 && !takes_matrix {
             let x = eval_expr(context, &expressions[0], None)?;

@@ -1,0 +1,38 @@
+REPL commands
+
+  :help [topic]                  Open a function, category, or this guide.
+  :help search <keywords>        Find functions by mathematical concept.
+  :save NAME                     Save the current calculator session as a named snapshot.
+  :load NAME                     Restore a named session snapshot.
+  :run PATH                      Evaluate a Kalker script file.
+  :format pretty|raw|json|latex|markdown
+                                 Change the output format.
+  :why                           Explain how the previous result was displayed.
+  :digits N                      Set working precision in decimal digits (not an accuracy guarantee).
+  :timeout MS                    Set the evaluation timeout; 0 disables it.
+  base N                         Also show results in base N (2 through 36).
+  mode [normal|eng]       Change scientific notation style.
+  clear                          Clear the terminal screen.
+  exit                           Leave Kalker.
+
+Terminal plots
+
+  plot(expr, variable, min, max)     Plot a real function.
+  plotc(expr, parameter, min, max)   Plot a complex-valued path in the complex plane.
+  Examples: plot(sin(x), x, -pi, pi), plotc(exp(i*t), t, 0, 2*pi).
+
+From the shell
+
+  kalker --help                  List available CLI flags.
+  kalker --run PATH              Run a Kalker script without starting the REPL; use assert(...) for checks.
+  kalker --json EXPR             Print a JSON result.
+
+Existing configuration files
+
+  In the configuration directory's kalker folder, default.kalker is loaded
+  automatically at startup. The legacy command load NAME loads NAME.kalker
+  from that same directory. To run a file at a specific path, use :run PATH.
+
+  Linux: ~/.config/kalker/
+  macOS: ~/Library/Application Support/kalker/
+  Windows: %APPDATA%/kalker/

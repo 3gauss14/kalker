@@ -10,6 +10,8 @@ pub struct CalculationResult {
     radix: u8,
     is_approximation: bool,
     exact_form: Option<String>,
+    exact_is_integer: bool,
+    exact_explanation: Option<&'static str>,
     equation_variable: Option<String>,
     equation_variables: Vec<String>,
 }
@@ -38,12 +40,27 @@ impl CalculationResult {
             radix,
             is_approximation,
             exact_form: None,
+            exact_is_integer: false,
+            exact_explanation: None,
             equation_variable,
             equation_variables,
         }
     }
 
-    pub(crate) fn set_exact_form(&mut self, form: String, expected: f64) {
+    pub(crate) fn set_exact_rational(&mut self, rational: &num_rational::BigRational) {
+        self.exact_form = Some(crate::exact::display(rational));
+        self.exact_is_integer = rational.is_integer();
+        self.exact_explanation = Some(
+            "Exact arithmetic evaluated the written digits as integers or reduced fractions, without rounding intermediate operations.",
+        );
+    }
+
+    pub(crate) fn set_exact_form(
+        &mut self,
+        form: String,
+        expected: f64,
+        explanation: &'static str,
+    ) {
         let evaluated = self.value.to_f64();
         // Keep the symbolic hint only when the numerical evaluation agrees.
         let error = (evaluated - expected).abs();
@@ -60,7 +77,35 @@ impl CalculationResult {
             && expected.is_finite()
             && agrees
         {
+            self.exact_is_integer = form.parse::<i128>().is_ok();
             self.exact_form = Some(form);
+            self.exact_explanation = Some(explanation);
+        }
+    }
+
+    /// A proven exact display form, when supported for this expression.
+    #[wasm_bindgen(js_name = exactForm)]
+    pub fn exact_form(&self) -> Option<String> {
+        self.exact_form.clone()
+    }
+
+    /// Whether a scalar result is available only as a numerical evaluation.
+    #[wasm_bindgen(js_name = isApproximation)]
+    pub fn is_approximation(&self) -> bool {
+        self.exact_form.is_none()
+            && (self.is_approximation || matches!(&self.value, KalkValue::Number(..)))
+    }
+
+    /// Explain the provenance of the last result, without inferring an exact
+    /// form from the numerical value or promising a number of accurate digits.
+    #[wasm_bindgen(js_name = explanation)]
+    pub fn explanation(&self) -> String {
+        if let Some(reason) = self.exact_explanation {
+            reason.into()
+        } else if self.is_approximation() {
+            "The numerical backend evaluated this expression; no exact form was proven for this result.".into()
+        } else {
+            "This result has no exact scalar form to display.".into()
         }
     }
 
@@ -83,8 +128,18 @@ impl CalculationResult {
     pub fn to_string_pretty_format(&self, format: ScientificNotationFormat) -> String {
         if self.radix == 10 {
             if let Some(exact) = &self.exact_form {
+                let (finite, nonzero) = match &self.value {
+                    KalkValue::Number(real, ..) => (real.is_finite(), *real != 0.0),
+                    _ => (false, false),
+                };
+                if !finite
+                    || (!nonzero && exact != "0")
+                    || (self.exact_is_integer && exact.len() <= 30)
+                {
+                    return format!("= {}", exact);
+                }
                 let mut numeric = self.value.to_string_pretty_radix_numeric(10, format);
-                if numeric == "0" && self.value.to_f64() != 0.0 && exact != "0" {
+                if numeric == "0" && nonzero && exact != "0" {
                     numeric = self
                         .value
                         .to_scientific_notation(ComplexNumberType::Real)
@@ -98,26 +153,30 @@ impl CalculationResult {
             }
         }
 
+        if self.radix != 10 && self.exact_is_integer {
+            if let Some(exact) = &self.exact_form {
+                if let Some(integer) = num_bigint::BigInt::parse_bytes(exact.as_bytes(), 10) {
+                    let suffix =
+                        crate::text_utils::normal_to_subscript(self.radix.to_string().chars());
+                    return format!(
+                        "= {}\n{}{}",
+                        exact,
+                        integer.to_str_radix(u32::from(self.radix)),
+                        suffix
+                    );
+                }
+            }
+        }
+
         let value = if self.radix == 10 {
-            self.value.to_string_pretty_radix(10, format)
+            self.value.to_string_pretty_radix_numeric(10, format)
         } else {
             format!(
                 "{}\n{}",
-                self.value.to_string_pretty_radix(10, format),
-                self.value.to_string_pretty_radix(self.radix, format),
+                self.value.to_string_pretty_radix_numeric(10, format),
+                self.value
+                    .to_string_pretty_radix_numeric(self.radix, format),
             )
-        };
-
-        let decimal_count = if let Some(dot_index) = value.chars().position(|c| c == '.') {
-            let end_index = value
-                .chars()
-                .position(|c| c == ' ' || c == 'i')
-                .unwrap_or(value.len())
-                - 1;
-
-            end_index.saturating_sub(dot_index)
-        } else {
-            0
         };
 
         let equation_variable = if let Some(name) = &self.equation_variable {
@@ -137,7 +196,7 @@ impl CalculationResult {
             String::new()
         };
 
-        if self.is_approximation || decimal_count == 10 {
+        if self.is_approximation() || self.radix != 10 && self.exact_form.is_some() {
             format!("{}{}≈ {}", vars_display, equation_variable, value)
         } else {
             format!("{}{}= {}", vars_display, equation_variable, value)
@@ -181,6 +240,13 @@ impl CalculationResult {
     #[wasm_bindgen(js_name = estimate)]
     pub fn estimate_js(&self) -> Option<String> {
         self.value.estimate().map(|x| x.value)
+    }
+}
+
+impl CalculationResult {
+    /// Borrow the typed numerical result for Rust consumers.
+    pub fn value(&self) -> &KalkValue {
+        &self.value
     }
 }
 
@@ -245,6 +311,108 @@ mod symbolic_output_tests {
         assert!(display.starts_with("= 1/100000000000 "), "{}", display);
         let no_false_cancellation = result("1-0.99999999999999999999", "rad").to_string_pretty();
         assert_ne!(no_false_cancellation, "= 1");
+    }
+
+    #[test]
+    fn exact_arithmetic_preserves_large_results_and_literal_provenance() {
+        for (expr, expected) in [
+            (
+                "2^256",
+                "115792089237316195423570985008687907853269984665640564039457584007913129639936",
+            ),
+            (
+                "50!",
+                "30414093201713378043612608166064768844377641568960512000000000000",
+            ),
+            ("9007199254740993-9007199254740992", "1"),
+            ("0.99999999999999999999-1", "-1/100000000000000000000"),
+            ("(1e400+1)-1e400", "1"),
+            ("(1/7)^(-4)", "2401"),
+            ("0xFF/0b10", "255/2"),
+            ("123 456_10 / 25", "123456/25"),
+            ("(25%)/2", "1/8"),
+        ] {
+            let value = result(expr, "rad");
+            assert_eq!(value.exact_form().as_deref(), Some(expected), "{}", expr);
+            assert!(!value.is_approximation(), "{}", expr);
+        }
+        let large_radix = result("0x20000000000001", "rad");
+        assert_eq!(
+            large_radix.to_string_pretty(),
+            "= 9007199254740993\n20000000000001₁₆"
+        );
+        let tiny = result("1/(1-0.99999999999999999999)", "rad");
+        assert_eq!(tiny.to_string_pretty(), "= 100000000000000000000");
+        assert_eq!(tiny.to_f64(), 1e20);
+        assert!(tiny.explanation().contains("written digits"));
+        assert_eq!(result("1/(3-3.0000000000000000001)", "rad").to_f64(), -1e19);
+    }
+
+    #[test]
+    fn exact_variables_are_lazy_and_ans_is_a_snapshot() {
+        let mut context = Context::new();
+        let mut evaluate = |input: &str| {
+            #[cfg(feature = "rug")]
+            return parser::eval(&mut context, input, 128);
+            #[cfg(not(feature = "rug"))]
+            return parser::eval(&mut context, input);
+        };
+        let mut check = |input: &str, expected: &str| {
+            let actual = evaluate(input).unwrap().unwrap();
+            assert_eq!(actual.exact_form().as_deref(), Some(expected), "{input}");
+        };
+        check("a=1/3; a+1/3", "2/3");
+        check("ans+1/3", "1");
+        check("b=a; a=2/7; b", "2/7");
+        check("a=1/5; b", "1/5");
+        assert!(evaluate("a=1/9; 1+").is_err());
+        assert_eq!(
+            evaluate("b").unwrap().unwrap().exact_form().as_deref(),
+            Some("1/5")
+        );
+        assert_eq!(
+            evaluate("1/7; ans+1/7")
+                .unwrap()
+                .unwrap()
+                .exact_form()
+                .as_deref(),
+            Some("2/7")
+        );
+        assert_eq!(
+            evaluate("a=sin(30); b").unwrap().unwrap().exact_form(),
+            None
+        );
+        assert_eq!(evaluate("ans+1").unwrap().unwrap().exact_form(), None);
+        for input in ["1/0", "1/((1e20+1)-1e20-1)"] {
+            assert!(
+                evaluate(input)
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("Division by zero"),
+                "{}",
+                input
+            );
+        }
+    }
+
+    #[test]
+    fn explanation_distinguishes_identities_from_numerical_results() {
+        let identity = result("sqrt(8)", "rad");
+        assert_eq!(identity.exact_form().as_deref(), Some("2√2"));
+        assert!(identity.explanation().contains("Perfect-square"));
+        let no_guess = result("sin(asin(1/3))", "rad").to_string_pretty();
+        assert!(
+            no_guess.starts_with("≈ ") && !no_guess.contains("1/3"),
+            "{}",
+            no_guess
+        );
+        for input in ["sin(30)", "ln(-1)", "sqrt(-2)", "2^(1/3)", "0^0"] {
+            let calculation = result(input, "rad");
+            assert_eq!(calculation.exact_form(), None, "{input}");
+            assert!(calculation.is_approximation());
+            assert!(calculation.explanation().contains("no exact form"));
+        }
     }
 
     #[test]

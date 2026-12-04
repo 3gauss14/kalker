@@ -12,16 +12,52 @@ env:
 
 jobs:
   native:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            shell: bash
+            binary: target/debug/kalker
+          - os: macos-14
+            shell: bash
+            binary: target/debug/kalker
+          - os: windows-2022
+            shell: 'msys2 {0}'
+            binary: target/debug/kalker.exe
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - uses: dtolnay/rust-toolchain@stable
+        if: runner.os != 'Windows'
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --locked
-      - run: cargo test -p kalk --no-default-features --locked
+        if: runner.os != 'Windows'
+      - uses: msys2/setup-msys2@v2
+        if: runner.os == 'Windows'
+        with:
+          msystem: MINGW64
+          path-type: inherit
+          install: >-
+            base-devel
+            diffutils
+            m4
+            make
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-rust
+      - run: set -e; cargo test --workspace --locked
+      - run: set -e; cargo test -p kalk --no-default-features --locked
+      - run: set -e; cargo build -p kalker --locked && node scripts/parity-cli.mjs "${{ matrix.binary }}"
+      - if: runner.os == 'Linux'
+        run: python3 scripts/test-release-artifact.py
 
   web:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -41,3 +77,4 @@ jobs:
         working-directory: web
       - run: npm ci && npm test && npm run build:assets
         working-directory: mobile
+      - run: node web/tests/backend-parity.mjs

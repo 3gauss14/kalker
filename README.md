@@ -159,9 +159,76 @@ Use the CLI's `--raw` option to print the underlying numeric result without
 pretty rounding. `--precision` selects the working number of bits without
 implicitly enabling raw output.
 
+## Interactive guide and reproducible calculations
+
+Type `help` for the short guide, `help matrix` for a category,
+`help zeta` for a function, or `help solve` to search by task. In a terminal,
+Tab completes topics and function names. The catalogue's examples are evaluated
+in the test suite. Misspelled calls may suggest a nearby function and its help.
+
+| CLI input | Purpose |
+| --- | --- |
+| `:why` | Explain why the previous result has an exact form, or why it is numerical. |
+| `:digits 40` | Use at least 40 decimal digits of working precision in the native calculator. This is not a guarantee of 40 correct output digits. Noninteractive equivalent: `--digits 40`. |
+| `:timeout 2000` | Set a per-evaluation limit in milliseconds; `0` disables the limit. The CLI starts at 10 seconds. Ctrl+C cancels a running interactive evaluation at the next cancellation check; individual native operations may delay that check. |
+| `:format pretty\|raw\|json\|latex\|markdown` | Choose human-readable, raw, machine-readable, or copyable math output. Markdown uses a LaTeX display block. |
+| `:save notes`, `:load notes` | Replay a named session, storing successful inputs with their working precision. Does not export history, startup files, or presentation settings; load under the same startup inputs and angle mode. Existing saves are not overwritten. |
+| `:run path/to/file.kalker` | Run an explicit file in the REPL. `#` starts a comment; semicolons separate statements. `assert(condition)` fails if the Boolean condition is false. |
+| `plot(sin(x),x,-π,π)` | Draw a sampled real graph in the terminal using Braille. `plotc(exp(i*t),t,0,2*pi)` draws a complex trajectory. The renderer skips invalid/gapped samples, limits work, and cannot prove continuity. |
+
+Run a script without opening the REPL:
+
+```sh
+kalker --run examples/linear-system.kalker
+kalker --json "1/3"
+```
+
+The versioned JSON envelope is `{"schema":1,"result":…}`. Results contain a
+typed `value`, nullable `exact` expression, `approximate` flag, and
+`explanation`. Real and imaginary components are decimal **strings**, so
+consumers do not silently narrow the working precision to binary64. Vectors
+and matrices preserve shape; Boolean values remain Boolean. Declarations have
+`"result":null`. Failed noninteractive calculations return nonzero status and
+an error on stderr, not malformed JSON on stdout.
+
+## Exact results and numerical diagnostics
+
+The exact path uses source digits, arbitrary-size integers and reduced rational
+arithmetic for supported scalar expressions: decimal/scientific/radix literals,
+basic rational operations (including supported variables and `ans`), integer
+powers, percentages and nonnegative factorials, with explicit work bounds. Supported symbolic identities retain
+π and square roots. The numeric backend handles everything outside that subset;
+a nearby decimal is not evidence that a symbolic equality holds. `:why`
+explains the provenance instead of inferring it from printed digits.
+
+* `rref_ops(A)` returns records `(code,target,source,factor,matrix)`.
+  Rows are 1-based. Codes 0–4 are initial, swap, divide, row subtraction, and
+  tolerance cleanup. An unused row index is 0.
+* `linsolve_info(A,b)` returns `(status,solution,residual,ill,pivot_score)`.
+  Status 1 means unique; 0 inconsistent; 2 infinitely many; −1 numerical failure.
+  An unavailable field is `()`. `linresidual(A,x,b)` checks the Euclidean
+  norm of `Ax−b`. A small residual is not proof of a small solution error.
+* `roots(x^2-2,x,-2,2)` searches a finite interval. Each reported row has the
+  candidate, its absolute residual, final search width, and a conditioning
+  warning. A finite search can miss roots, including tangencies.
+  `rootcheck(x^2-2,x,1.4)` reports residual, estimated slope, estimated
+  correction and a conditioning warning at a supplied point.
+* `integratecheck(0,1,x^2,dx)` reports the integral estimate, estimated error,
+  number of evaluations and a conditioning/cancellation warning. Optional
+  arguments set tolerance and budget. Fixed-order samples and adaptive error
+  estimates are not certified bounds.
+
+The native CLI supports working precision above binary64, while web and mobile
+use binary64 (roughly 15–16 significant digits). Some special functions are
+still limited to binary64 on all platforms. See `help ln`, `help zeta` and
+the individual help entries for domain, branch and pole conventions.
+CI checks common numerical controls across native, direct WASM, web and
+mobile. The manual release workflow packages Windows, Linux and macOS binaries
+with a verified SHA-256 manifest; it does not publish to registries.
+
 ## Everyday toolkit (fork)
 
-Type `help` inside the CLI for the full list of fork functions.
+Type `help` inside the CLI to browse or search for functions.
 
 | Function | Example or convention |
 | --- | --- |

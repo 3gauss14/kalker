@@ -24,6 +24,8 @@ pub struct Context {
     symbol_table: Cell<SymbolTable>,
     angle_unit: String,
     timeout: Option<u32>,
+    #[cfg(not(target_arch = "wasm32"))]
+    interrupt_check: Option<fn() -> bool>,
     /// This is true whenever the parser is currently parsing a unit declaration.
     /// It is necessary to keep track of this in order to know when to find (figure out) units that haven't been defined yet.
     /// Unit names are instead treated as variables.
@@ -47,6 +49,8 @@ impl Context {
             symbol_table: Cell::from(SymbolTable::new()),
             angle_unit: DEFAULT_ANGLE_UNIT.into(),
             timeout: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            interrupt_check: None,
             parsing_unit_decl: false,
             unit_decl_base_unit: None,
             other_radix: None,
@@ -88,12 +92,25 @@ impl Context {
     #[wasm_bindgen(js_name = evaluate)]
     #[cfg(not(feature = "rug"))]
     pub fn js_eval(&mut self, input: &str) -> Result<Option<CalculationResult>, JsValue> {
-        let result = eval(self, input);
-
-        match result {
-            Ok(Some(value)) => Ok(Some(value)),
-            Ok(None) => Ok(None),
-            Err(err) => Err(err.to_string().into()),
+        let mut trial = self.fork();
+        match eval(&mut trial, input) {
+            Ok(result) => {
+                *self = trial;
+                Ok(result)
+            }
+            Err(err) => {
+                let candidate = match &err {
+                    KalkError::UndefinedFn(name) => crate::help::suggest(name),
+                    KalkError::UndefinedVar(name) => unresolved_call(input, name)
+                        .and_then(|(name, _)| crate::help::suggest(&name)),
+                    _ => None,
+                };
+                let message = candidate.map_or_else(
+                    || err.to_string(),
+                    |name| format!("{err} Did you mean `{name}`? Try `help {name}`."),
+                );
+                Err(message.into())
+            }
         }
     }
 }
@@ -112,7 +129,7 @@ pub fn eval(
     input: &str,
     #[cfg(feature = "rug")] precision: u32,
 ) -> Result<Option<CalculationResult>, KalkError> {
-    let statements = parse(context, input)?;
+    let (statements, exact) = parse_with_exact(context, input)?;
     let symbolic = if let Some(Stmt::Expr(expr)) = statements.last() {
         crate::symbolic::exact_form(
             expr,
@@ -137,13 +154,20 @@ pub fn eval(
         interpreter = interpreter.set_max_recursion_depth(max_recursion_depth);
     }
 
-    let result = interpreter.interpret(statements);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(check) = context.interrupt_check {
+        interpreter = interpreter.set_interrupt_check(check);
+    }
+
+    let result = interpreter.interpret_with_exact(statements, exact);
     if let Ok(Some(mut num)) = result {
         if !num.set_radix(context.other_radix.unwrap_or(10)) {
             Err(KalkError::InvalidBase)
         } else {
-            if let Some((form, expected)) = symbolic {
-                num.set_exact_form(form, expected);
+            if num.is_approximation() {
+                if let Some((form, expected, explanation)) = symbolic {
+                    num.set_exact_form(form, expected, explanation);
+                }
             }
             Ok(Some(num))
         }
@@ -156,6 +180,15 @@ pub fn eval(
 ///
 /// `None` will be returned if the last statement is a declaration.
 pub fn parse(context: &mut Context, input: &str) -> Result<Vec<Stmt>, KalkError> {
+    parse_with_exact(context, input).map(|(statements, _)| statements)
+}
+
+type ExactPlans = Vec<Option<std::sync::Arc<crate::exact::ExactExpr>>>;
+
+fn parse_with_exact(
+    context: &mut Context,
+    input: &str,
+) -> Result<(Vec<Stmt>, ExactPlans), KalkError> {
     let original = context.symbol_table.get_mut().clone();
     let result = parse_inner(context, input);
     if result.is_err() {
@@ -164,7 +197,7 @@ pub fn parse(context: &mut Context, input: &str) -> Result<Vec<Stmt>, KalkError>
     result
 }
 
-fn parse_inner(context: &mut Context, input: &str) -> Result<Vec<Stmt>, KalkError> {
+fn parse_inner(context: &mut Context, input: &str) -> Result<(Vec<Stmt>, ExactPlans), KalkError> {
     let mut lexer = Lexer::new(input);
     context.tokens = lexer.lex();
     context.pos = 0;
@@ -173,6 +206,8 @@ fn parse_inner(context: &mut Context, input: &str) -> Result<Vec<Stmt>, KalkErro
     context.other_radix = lexer.get_other_radix();
 
     let mut statements: Vec<Stmt> = Vec::new();
+    let mut exact = Vec::new();
+    skip_newlines(context);
     while !is_at_end(context) {
         context.current_stmt_start_pos = context.pos;
         let parsed = match parse_stmt(context) {
@@ -182,6 +217,16 @@ fn parse_inner(context: &mut Context, input: &str) -> Result<Vec<Stmt>, KalkErro
         };
         let symbol_table = context.symbol_table.get_mut();
         let analysed = analysis::analyse_stmt(symbol_table, parsed)?;
+        let tokens = &context.tokens[context.current_stmt_start_pos..context.pos];
+        let plan = match &analysed {
+            Stmt::VarDecl(_, expr) | Stmt::Expr(expr) => crate::exact::plan(expr, tokens),
+            _ => None,
+        }
+        .map(std::sync::Arc::new);
+        if let (Stmt::VarDecl(identifier, _), Some(plan)) = (&analysed, &plan) {
+            symbol_table.set_exact_var(&identifier.full_name, plan.clone());
+        }
+        exact.push(plan);
         statements.push(analysed);
 
         if match_token(context, TokenKind::Semicolon) {
@@ -191,7 +236,7 @@ fn parse_inner(context: &mut Context, input: &str) -> Result<Vec<Stmt>, KalkErro
         skip_newlines(context);
     }
 
-    Ok(statements)
+    Ok((statements, exact))
 }
 
 fn parse_stmt(context: &mut Context) -> Result<Stmt, KalkError> {
@@ -902,7 +947,7 @@ fn skip_newlines(context: &mut Context) {
     }
 }
 
-fn string_to_num(value: &str) -> Result<KalkFloat, KalkError> {
+pub(crate) fn string_to_num(value: &str) -> Result<KalkFloat, KalkError> {
     let normalized: String = value.chars().filter(|c| !c.is_whitespace()).collect();
     let (digits, base) = if let Some((digits, base)) = normalized.split_once('_') {
         (
@@ -1222,4 +1267,284 @@ mod tests {
             ))
         );
     }
+}
+
+/// A compiled plot expression with its own evaluator state. Sampling never
+/// changes the session's variables, functions, units, angle mode, or `ans`.
+pub struct PlotSampler {
+    symbols: SymbolTable,
+    angle_unit: String,
+    recursion_limit: u32,
+    timeout: u32,
+    #[cfg(not(target_arch = "wasm32"))]
+    interrupt_check: Option<fn() -> bool>,
+    #[cfg(feature = "rug")]
+    precision: u32,
+    variable: Identifier,
+    expression: Expr,
+}
+
+impl PlotSampler {
+    /// Evaluate one sample, giving it no more than `remaining_ms` of the
+    /// caller's remaining wall-clock budget.
+    pub fn sample(&mut self, parameter: f64, remaining_ms: u32) -> Result<(f64, f64), KalkError> {
+        use crate::kalk_value::KalkValue;
+        self.symbols.set(Stmt::VarDecl(
+            self.variable.clone(),
+            Box::new(Expr::Preevaluated(KalkValue::from(parameter))),
+        ));
+        let context = interpreter::Context::new(
+            &mut self.symbols,
+            &self.angle_unit,
+            #[cfg(feature = "rug")]
+            self.precision,
+            Some(u128::from(self.timeout.min(remaining_ms))),
+        )
+        .set_max_recursion_depth(self.recursion_limit);
+        #[cfg(not(target_arch = "wasm32"))]
+        let context = match self.interrupt_check {
+            Some(check) => context.set_interrupt_check(check),
+            None => context,
+        };
+        let mut context = context;
+        plot_number(interpreter::eval_expr(
+            &mut context,
+            &self.expression,
+            None,
+        )?)
+    }
+}
+
+/// Compile an expression once for repeated sampling. Bounds are evaluated
+/// before introducing the sampling variable, using the existing session.
+pub fn prepare_plot(
+    context: &mut Context,
+    expression: &str,
+    variable: &str,
+    lower: &str,
+    upper: &str,
+    #[cfg(feature = "rug")] precision: u32,
+) -> Result<(PlotSampler, f64, f64), KalkError> {
+    let tokens = Lexer::new(variable).lex();
+    let name = match &tokens[..] {
+        [first, end]
+            if first.kind == TokenKind::Identifier
+                && first.value == variable
+                && end.kind == TokenKind::Eof =>
+        {
+            &first.value
+        }
+        _ => {
+            return Err(KalkError::Expected(
+                "a plot variable name, such as x".into(),
+            ))
+        }
+    };
+    let mut sandbox = context.fork();
+    let symbols = sandbox.symbol_table.get_mut();
+    if name == "ans"
+        || name == "i"
+        || crate::prelude::is_constant(name)
+        || symbols.contains_fn(name)
+        || symbols.contains_unit(name)
+    {
+        return Err(KalkError::Expected(
+            "a plot variable name, not a reserved name".into(),
+        ));
+    }
+
+    let recursion_limit = context.max_recursion_depth.unwrap_or(96).min(96);
+    let timeout = context.timeout.unwrap_or(60).min(60);
+    #[cfg(feature = "rug")]
+    let precision = precision.clamp(32, 256);
+
+    let mut read_bound = |input| {
+        let bound = plot_expression(&mut sandbox, input)?;
+        let interpreter = interpreter::Context::new(
+            sandbox.symbol_table.get_mut(),
+            &context.angle_unit,
+            #[cfg(feature = "rug")]
+            precision,
+            Some(u128::from(timeout)),
+        )
+        .set_max_recursion_depth(recursion_limit);
+        #[cfg(not(target_arch = "wasm32"))]
+        let interpreter = match context.interrupt_check {
+            Some(check) => interpreter.set_interrupt_check(check),
+            None => interpreter,
+        };
+        let mut interpreter = interpreter;
+        let (real, imaginary) = plot_number(crate::interpreter::eval_expr(
+            &mut interpreter,
+            &bound,
+            None,
+        )?)?;
+        if imaginary != 0.0 {
+            return Err(KalkError::ExpectedReal);
+        }
+        Ok(real)
+    };
+    let lower = read_bound(lower)?;
+    let upper = read_bound(upper)?;
+    if lower >= upper {
+        return Err(KalkError::Expected("finite, increasing plot bounds".into()));
+    }
+
+    // Analyse the body like an ordinary one-argument function. This
+    // namespaces the sampling variable, so functions called by the plot
+    // keep their original globals even when a name is being sampled.
+    let scope = Identifier::from_full_name("#plot");
+    let variable = Identifier::parameter_from_name(name, &scope.full_name);
+    sandbox.tokens = Lexer::new(expression).lex();
+    sandbox.pos = 0;
+    let raw = match parse_stmt(&mut sandbox)? {
+        Stmt::Expr(body)
+            if is_at_end(&sandbox) && !matches!(*body, Expr::Binary(_, TokenKind::Equals, _)) =>
+        {
+            body
+        }
+        _ => {
+            return Err(KalkError::Expected(
+                "one plot expression without assignments".into(),
+            ))
+        }
+    };
+    let function = Stmt::FnDecl(scope, vec![variable.full_name.clone()], raw);
+    let expression = match analysis::analyse_stmt(sandbox.symbol_table.get_mut(), function)? {
+        Stmt::FnDecl(_, _, body)
+            if !matches!(*body, Expr::Equation(..) | Expr::EquationSystem(..)) =>
+        {
+            *body
+        }
+        _ => {
+            return Err(KalkError::Expected(
+                "one plot expression without equations".into(),
+            ))
+        }
+    };
+    Ok((
+        PlotSampler {
+            symbols: sandbox.symbol_table.into_inner(),
+            angle_unit: context.angle_unit.clone(),
+            recursion_limit,
+            timeout,
+            #[cfg(not(target_arch = "wasm32"))]
+            interrupt_check: context.interrupt_check,
+            #[cfg(feature = "rug")]
+            precision,
+            variable,
+            expression,
+        },
+        lower,
+        upper,
+    ))
+}
+
+fn plot_expression(context: &mut Context, input: &str) -> Result<Expr, KalkError> {
+    let mut statements = parse(context, input)?;
+    if statements.len() != 1 {
+        return Err(KalkError::Expected("one plot expression".into()));
+    }
+    match statements.pop() {
+        Some(Stmt::Expr(expression))
+            if !matches!(*expression, Expr::Equation(..) | Expr::EquationSystem(..)) =>
+        {
+            Ok(*expression)
+        }
+        _ => Err(KalkError::Expected(
+            "one plot expression without assignments or equations".into(),
+        )),
+    }
+}
+
+fn plot_number(value: crate::kalk_value::KalkValue) -> Result<(f64, f64), KalkError> {
+    use crate::kalk_value::KalkValue;
+    match value {
+        KalkValue::Number(real, imaginary, None) => {
+            let pair = (crate::primitive!(real), crate::primitive!(imaginary));
+            if pair.0.is_finite()
+                && pair.1.is_finite()
+                && !(pair.0 == 0.0 && real != 0.0)
+                && !(pair.1 == 0.0 && imaginary != 0.0)
+            {
+                Ok(pair)
+            } else {
+                Err(KalkError::Expected(
+                    "a finite, representable plot value".into(),
+                ))
+            }
+        }
+        KalkValue::Number(..) => Err(KalkError::InvalidUnit),
+        _ => Err(KalkError::Expected("a scalar number to plot".into())),
+    }
+}
+
+impl Context {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_interrupt_check(mut self, check: fn() -> bool) -> Self {
+        self.interrupt_check = Some(check);
+        self
+    }
+
+    /// Copy the evaluation state for a speculative or atomic calculation.
+    /// Parser scratch data is fresh; user variables, functions and units are independent.
+    pub fn fork(&mut self) -> Self {
+        Self {
+            tokens: Vec::new(),
+            pos: 0,
+            symbol_table: Cell::new(self.symbol_table.get_mut().clone()),
+            angle_unit: self.angle_unit.clone(),
+            timeout: self.timeout,
+            #[cfg(not(target_arch = "wasm32"))]
+            interrupt_check: self.interrupt_check,
+            parsing_unit_decl: false,
+            unit_decl_base_unit: None,
+            other_radix: None,
+            current_stmt_start_pos: 0,
+            quadrature_variables: Vec::new(),
+            max_recursion_depth: self.max_recursion_depth,
+        }
+    }
+
+    /// Character offset of the parser's current token after a syntax error.
+    pub fn error_offset(&self) -> Option<usize> {
+        self.tokens.get(self.pos).map(|token| token.span.0)
+    }
+}
+
+/// Whether this identifier names a function provided by the evaluator.
+pub fn is_builtin_function(name: &str) -> bool {
+    crate::prelude::is_prelude_func(name)
+}
+
+/// Locate an unambiguous function call for a diagnostic.
+pub fn function_offset(input: &str, name: &str) -> Option<usize> {
+    let tokens = Lexer::new(input).lex();
+    let mut hits = tokens
+        .windows(2)
+        .filter(|pair| pair[0].value == name && pair[1].kind == TokenKind::OpenParenthesis);
+    let offset = hits.next()?.first()?.span.0;
+    if hits.next().is_none() {
+        Some(offset)
+    } else {
+        None
+    }
+}
+
+/// Recover the source spelling of a possible misspelt call when an implicit
+/// product produced an undefined leading variable.
+pub fn unresolved_call(input: &str, undefined: &str) -> Option<(String, usize)> {
+    let tokens = Lexer::new(input).lex();
+    let mut matching = tokens.windows(2).filter(|pair| {
+        pair[0].kind == TokenKind::Identifier
+            && pair[1].kind == TokenKind::OpenParenthesis
+            && pair[0].span.1 == pair[1].span.0
+            && pair[0].value.starts_with(undefined)
+            && !crate::prelude::is_prelude_func(&pair[0].value)
+    });
+    let candidate = matching.next()?.first()?;
+    if matching.next().is_some() {
+        return None;
+    }
+    Some((candidate.value.clone(), candidate.span.0))
 }

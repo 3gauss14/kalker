@@ -1,10 +1,11 @@
 use crate::{ast::Expr, ast::Identifier, ast::Stmt, prelude};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Debug, Clone)]
 pub struct SymbolTable {
     pub(crate) hashmap: HashMap<String, Stmt>,
     pub(crate) unit_types: HashMap<String, ()>,
+    exact_vars: HashMap<String, Arc<crate::exact::ExactExpr>>,
 }
 
 impl SymbolTable {
@@ -12,6 +13,7 @@ impl SymbolTable {
         let mut symbol_table = SymbolTable {
             hashmap: HashMap::new(),
             unit_types: HashMap::new(),
+            exact_vars: HashMap::new(),
         };
 
         // i = sqrt(-1)
@@ -29,6 +31,7 @@ impl SymbolTable {
     pub fn insert(&mut self, value: Stmt) -> &mut Self {
         match &value {
             Stmt::VarDecl(identifier, _) => {
+                self.exact_vars.remove(&identifier.full_name);
                 self.hashmap
                     .insert(format!("var.{}", identifier.full_name), value);
             }
@@ -62,9 +65,11 @@ impl SymbolTable {
 
     pub fn set(&mut self, value: Stmt) {
         let existing_item = match &value {
-            Stmt::VarDecl(identifier, _) => self
-                .hashmap
-                .get_mut(&format!("var.{}", identifier.full_name)),
+            Stmt::VarDecl(identifier, _) => {
+                self.exact_vars.remove(&identifier.full_name);
+                self.hashmap
+                    .get_mut(&format!("var.{}", identifier.full_name))
+            }
             Stmt::UnitDecl(identifier, to_unit, _) => self
                 .hashmap
                 .get_mut(&format!("unit.{}.{}", identifier, to_unit)),
@@ -86,7 +91,20 @@ impl SymbolTable {
     }
 
     pub fn get_and_remove_var(&mut self, identifier: &str) -> Option<Stmt> {
+        self.exact_vars.remove(identifier);
         self.hashmap.remove(&format!("var.{}", identifier))
+    }
+
+    pub(crate) fn set_exact_var(
+        &mut self,
+        identifier: &str,
+        expression: Arc<crate::exact::ExactExpr>,
+    ) {
+        self.exact_vars.insert(identifier.into(), expression);
+    }
+
+    pub(crate) fn get_exact_var(&self, identifier: &str) -> Option<&crate::exact::ExactExpr> {
+        self.exact_vars.get(identifier).map(Arc::as_ref)
     }
 
     pub fn contains_var(&self, identifier: &str) -> bool {

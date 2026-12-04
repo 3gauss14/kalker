@@ -24,6 +24,11 @@ use std::fs;
 struct Context {
     base: u8,
     mode: ScientificNotationFormat,
+    style: output::Style,
+    precision: u32,
+    initial: parser::Context,
+    session: crate::session::Session,
+    last: Option<kalk::calculation_result::CalculationResult>,
 }
 
 pub fn start(
@@ -31,7 +36,7 @@ pub fn start(
     precision: u32,
     format: ScientificNotationFormat,
     no_leading_equal: bool,
-    raw: bool,
+    style: output::Style,
 ) {
     let mut editor = Editor::<RLHelper>::new();
     editor.set_helper(Some(RLHelper {
@@ -54,7 +59,8 @@ pub fn start(
     }
 
     // If in tty, print the welcome message
-    if atty::is(atty::Stream::Stdin) && atty::is(atty::Stream::Stdout) {
+    let interactive = atty::is(atty::Stream::Stdin) && atty::is(atty::Stream::Stdout);
+    if interactive {
         println!("kalker");
         println!(
             "{}",
@@ -65,10 +71,17 @@ pub fn start(
     let mut repl = Context {
         base: 10u8,
         mode: format,
+        style,
+        precision,
+        initial: parser.fork(),
+        session: crate::session::Session::default(),
+        last: None,
     };
 
     loop {
-        let prompt = if cfg!(windows) {
+        let prompt = if !interactive {
+            String::new()
+        } else if cfg!(windows) {
             String::from(">> ")
         } else {
             Cyan.paint(">> ").to_string()
@@ -77,11 +90,13 @@ pub fn start(
 
         match readline {
             Ok(input) => {
-                if input == "exit" {
+                if input.trim() == "exit" {
                     break;
                 }
                 editor.add_history_entry(input.as_str());
-                eval_repl(&mut repl, parser, &input, precision, no_leading_equal, raw);
+                if let Err(error) = eval_repl(&mut repl, parser, &input, no_leading_equal) {
+                    print_err(&error);
+                }
             }
             Err(ReadlineError::Interrupted) => continue,
             _ => break,
@@ -93,79 +108,147 @@ pub fn start(
     }
 }
 
+pub(crate) fn help_query(input: &str) -> Option<&str> {
+    let input = input.trim();
+    let mut parts = input.splitn(2, char::is_whitespace);
+    match parts.next()? {
+        "help" | ":help" => Some(parts.next().unwrap_or("").trim()),
+        _ => None,
+    }
+}
+
 fn eval_repl(
     repl: &mut self::Context,
     parser: &mut parser::Context,
     input: &str,
-    precision: u32,
     no_leading_equal: bool,
-    raw: bool,
-) {
+) -> Result<(), String> {
+    let _evaluation = crate::interrupt::Evaluation::begin();
     let input = input.trim();
+    if let Some(query) = help_query(input) {
+        println!("{}", crate::help::render(query));
+        return Ok(());
+    }
     let bare_vagabnd = input == "vagabnd" && !parser.has_variable("vagabnd");
     if crate::easter_eggs::run(input, bare_vagabnd) {
-        return;
+        return Ok(());
+    }
+    if let Some(plot) = crate::plot::run(input, parser, repl.precision) {
+        println!("{}", plot?);
+        return Ok(());
     }
 
-    if let Some(file_name) = input.strip_prefix("load ") {
-        if let Some(file_path) = crate::get_input_file_by_name(file_name) {
-            if let Err(error) = crate::load_input_file(&file_path, precision, parser) {
-                print_err(&error);
+    let (cmd, arg) = input
+        .split_once(char::is_whitespace)
+        .map_or((input, ""), |(c, a)| (c, a.trim()));
+    match cmd {
+        "" => return Ok(()),
+        "clear" if arg.is_empty() => {
+            print!("\x1B[2J");
+            return Ok(());
+        }
+        ":why" if arg.is_empty() => {
+            println!(
+                "{}",
+                repl.last
+                    .as_ref()
+                    .map_or_else(|| "No previous result.".into(), |r| r.explanation())
+            );
+            return Ok(());
+        }
+        ":format" => {
+            repl.style =
+                output::Style::parse(arg).ok_or("Usage: :format pretty|raw|json|latex|markdown")?;
+            return Ok(());
+        }
+        ":digits" => {
+            let digits = arg.parse().map_err(|_| "Usage: :digits N")?;
+            repl.precision = crate::digit_precision(digits)?;
+            return Ok(());
+        }
+        ":timeout" => {
+            let millis: u32 = arg
+                .parse()
+                .map_err(|_| "Usage: :timeout MS (0 disables the limit)")?;
+            let limit = if millis == 0 { None } else { Some(millis) };
+            *parser = parser.fork().set_timeout(limit);
+            repl.initial = repl.initial.fork().set_timeout(limit);
+            return Ok(());
+        }
+        ":save" => {
+            repl.session.save(arg)?;
+            println!("Saved session: {arg}");
+            return Ok(());
+        }
+        ":load" => {
+            let restored = crate::session::Session::read(arg)?;
+            let mut candidate = repl.initial.fork();
+            let mut last = None;
+            for step in restored.chunks() {
+                let (bits, source) = step?;
+                if let Some(result) = output::evaluate(&mut candidate, source, bits, repl.base)? {
+                    last = Some(result);
+                }
             }
-        } else {
-            eprintln!("Unable to find '{}'", file_name);
+            *parser = candidate;
+            repl.session = restored;
+            repl.last = last;
+            println!("Loaded session: {arg}");
+            return Ok(());
         }
-
-        return;
-    }
-
-    let mut words = input.split_whitespace();
-    match (words.next(), words.next(), words.next()) {
-        (Some("base"), Some(base), None) => {
-            match base.parse::<u8>() {
-                Ok(base) if (2..50).contains(&base) => repl.base = base,
-                _ => print_err("Invalid number base. Expected an integer between 2 and 49."),
-            }
-            return;
+        ":run" => {
+            let source = crate::session::read_source(std::path::Path::new(arg))?;
+            return evaluate(
+                repl,
+                parser,
+                &crate::session::uncomment(&source),
+                no_leading_equal,
+            );
         }
-        (Some("mode"), Some("normal"), None) => {
-            repl.mode = ScientificNotationFormat::Normal;
-            return;
+        "load" if !arg.is_empty() => {
+            let file = crate::get_input_file_by_name(arg)
+                .ok_or_else(|| format!("Unable to find '{arg}'"))?;
+            let source = crate::session::read_source(std::path::Path::new(&file))?;
+            let source = crate::session::uncomment(&source);
+            output::evaluate(parser, &source, repl.precision, repl.base)?;
+            repl.session.remember(&source, repl.precision);
+            return Ok(());
         }
-        (Some("mode"), Some("eng"), None) => {
-            repl.mode = ScientificNotationFormat::Engineering;
-            return;
+        "base" if !arg.is_empty() && !arg.contains(char::is_whitespace) => {
+            repl.base = arg
+                .parse::<u8>()
+                .ok()
+                .filter(|x| (2..=36).contains(x))
+                .ok_or("Invalid number base. Expected an integer between 2 and 36.")?;
+            return Ok(());
         }
-        (Some("mode"), _, _) => {
-            print_err("Invalid mode. Use `mode normal` or `mode eng`.");
-            return;
+        "mode" => {
+            repl.mode = match arg {
+                "normal" => ScientificNotationFormat::Normal,
+                "eng" => ScientificNotationFormat::Engineering,
+                _ => return Err("Invalid mode. Use `mode normal` or `mode eng`.".into()),
+            };
+            return Ok(());
         }
+        _ if cmd.starts_with(':') => return Err(format!("Unknown command: {cmd}. Try help.")),
         _ => {}
     }
-
-    match input {
-        "" => eprint!(""),
-        "clear" => print!("\x1B[2J"),
-        "help" => print_cli_help(),
-        _ => {
-            if let Err(error) = output::eval(
-                parser,
-                input,
-                precision,
-                repl.base,
-                repl.mode,
-                no_leading_equal,
-                raw,
-            ) {
-                print_err(&error);
-            }
-        }
-    }
+    evaluate(repl, parser, input, no_leading_equal)
 }
 
-fn print_cli_help() {
-    let help_text = include_str!("../help.txt");
-    println!("{}", help_text);
+fn evaluate(
+    repl: &mut Context,
+    parser: &mut parser::Context,
+    input: &str,
+    no_leading_equal: bool,
+) -> Result<(), String> {
+    let result = output::evaluate(parser, input, repl.precision, repl.base)?;
+    output::render(result.as_ref(), repl.style, repl.mode, no_leading_equal);
+    repl.session.remember(input, repl.precision);
+    if result.is_some() {
+        repl.last = result;
+    }
+    Ok(())
 }
 
 struct LineHighlighter {}
@@ -259,6 +342,17 @@ impl Completer for RLHelper {
         pos: usize,
         _ctx: &rustyline::Context<'_>,
     ) -> Result<(usize, Vec<Self::Candidate>), ReadlineError> {
+        let slice = &line[..pos];
+        if let Some(prefix) = help_query(slice) {
+            if slice.chars().any(char::is_whitespace) {
+                let start = pos - prefix.len();
+                let candidates = crate::help::completion_candidates(prefix)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                return Ok((start, candidates));
+            }
+        }
         for key in COMPLETION_FUNCS.keys() {
             let slice = &line[..pos];
             if slice.ends_with(key) {
@@ -290,11 +384,27 @@ impl Completer for RLHelper {
             }
         }
 
-        Ok((0, vec![line.to_string()]))
+        let prefix: String = slice
+            .chars()
+            .rev()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if prefix.is_empty() {
+            return Ok((pos, Vec::new()));
+        }
+        let candidates = crate::help::function_candidates(&prefix)
+            .into_iter()
+            .map(|name| format!("{name}()"))
+            .collect();
+        Ok((pos - prefix.len(), candidates))
     }
 
     fn update(&self, line: &mut rustyline::line_buffer::LineBuffer, start: usize, elected: &str) {
-        line.backspace(line.pos() - start);
+        let count = line.as_str()[start..line.pos()].chars().count();
+        line.backspace(count);
         line.insert_str(line.pos(), elected);
         line.move_forward(if elected.ends_with(')') || elected.ends_with('⟧') {
             elected.chars().count() - 1

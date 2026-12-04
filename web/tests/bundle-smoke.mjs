@@ -35,10 +35,14 @@ async function calc(input, base = 10) {
     return result;
 }
 
-assert.equal((await calc("pi_hex(1)")).value, "= 2");
-assert.equal((await calc("det([1, 2\n3, 5])")).value, "= -1");
+assert.match((await calc("pi_hex(1)")).value, /^[=≈] 2$/u);
+assert.match((await calc("det([1, 2\n3, 5])")).value, /^[=≈] -1$/u);
 assert.equal((await calc("v = 11")).error, undefined);
 assert.ok((await calc("2+")).error);
 assert.equal((await calc("v+1")).value, "= 12");
 assert.match((await calc("20", 16)).value, /14₁₆/);
+assert.match((await calc("help zeta")).value, /zeta\(2\)/u);
+assert.match((await calc("help solve")).value, /linsolve/u);
+assert.match((await calc("ztea(2)")).error, /help zeta/u);
+assert.match((await calc(":why")).value, /Exact arithmetic/u);
 console.log("Production worker evaluated fork functions, multiline input, and retained variables.");

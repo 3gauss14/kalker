@@ -256,6 +256,59 @@ pub fn integrate(
     expr: &Expr,
     variable: &str,
 ) -> Result<KalkValue, KalkError> {
+    Ok(integral_estimate(context, a, b, expr, variable, IntegralOptions::default())?.value)
+}
+
+#[path = "numerical_diagnostics.rs"]
+mod diagnostics;
+pub(crate) use diagnostics::{integrate_check, root_check, roots};
+
+#[derive(Clone, Copy)]
+struct IntegralOptions {
+    relative_tolerance: f64,
+    max_evaluations: usize,
+}
+
+impl Default for IntegralOptions {
+    fn default() -> Self {
+        Self {
+            relative_tolerance: 1.25e-7,
+            max_evaluations: 100_000,
+        }
+    }
+}
+
+struct IntegralEstimate {
+    value: KalkValue,
+    error: KalkFloat,
+    evaluations: usize,
+    poorly_conditioned: bool,
+}
+
+struct PanelEstimate {
+    value: KalkValue,
+    error: KalkFloat,
+    magnitude: KalkFloat,
+}
+
+impl PanelEstimate {
+    fn merge(self, other: Self) -> Result<Self, KalkError> {
+        Ok(Self {
+            value: self.value.add_without_unit(&other.value)?,
+            error: self.error + other.error,
+            magnitude: self.magnitude + other.magnitude,
+        })
+    }
+}
+
+fn integral_estimate(
+    context: &mut interpreter::Context,
+    a: &Expr,
+    b: &Expr,
+    expr: &Expr,
+    variable: &str,
+    options: IntegralOptions,
+) -> Result<IntegralEstimate, KalkError> {
     let a = interpreter::eval_expr(context, a, None)?;
     let b = interpreter::eval_expr(context, b, None)?;
     if !a.is_finite() || !b.is_finite() || a.get_unit().is_some() || b.get_unit().is_some() {
@@ -264,7 +317,12 @@ pub fn integrate(
         ));
     }
     if same_point(&a, &b) {
-        return Ok(KalkValue::from(0));
+        return Ok(IntegralEstimate {
+            value: KalkValue::from(0),
+            error: center_step(&a, 0.0),
+            evaluations: 0,
+            poorly_conditioned: false,
+        });
     }
     // A complex interval means the straight segment from a to b (the
     // convention already supported by the calculator). The signed or
@@ -283,8 +341,8 @@ pub fn integrate(
             bind(ctx, variable, point);
             interpreter::eval_expr(ctx, expr, None)
         };
-        let mut sum = None;
-        let mut budget = 100_000;
+        let mut sum: Option<PanelEstimate> = None;
+        let mut budget = options.max_evaluations;
         // Independent panels help resolve narrow interior features and
         // prevent convergence due merely to opposite endpoint signs.
         const PANELS: u32 = 8;
@@ -305,6 +363,7 @@ pub fn integrate(
             let midpoint = pair[0]
                 .clone()
                 .add_without_unit(&scale(pair[1].clone().sub_without_unit(&pair[0])?, 0.5)?)?;
+            budget = budget.checked_sub(1).ok_or_else(failure)?;
             let value = sample(midpoint)?;
             if value.is_finite() {
                 reference = max(reference, norm(&value));
@@ -319,15 +378,40 @@ pub fn integrate(
                 Some(reference.clone()),
                 0,
                 &mut budget,
+                options.relative_tolerance,
             )?
-            .ok_or_else(failure)?;
+            .ok_or_else(|| {
+                if budget < 16 {
+                    KalkError::EvaluationError(
+                        "Integral did not converge within its evaluation budget".into(),
+                    )
+                } else {
+                    failure()
+                }
+            })?;
             sum = Some(if let Some(prev) = sum {
-                answer.add_without_unit(&prev)?
+                answer.merge(prev)?
             } else {
                 answer
             });
         }
-        sum.filter(KalkValue::is_finite).ok_or_else(failure)
+        let estimate = sum
+            .filter(|sum| sum.value.is_finite() && sum.error.is_finite())
+            .ok_or_else(failure)?;
+        // Fixed binary64 node/weight rounding, cancellation, and repeated
+        // samples can make consecutive refinements agree too closely.
+        let evaluations = options.max_evaluations - budget;
+        let rounding_floor = estimate.magnitude.clone() * (f64::EPSILON * 8.0 * evaluations as f64);
+        let error = max(estimate.error, rounding_floor);
+        let magnitude = norm(&estimate.value);
+        let poorly_conditioned = error > magnitude.clone() * options.relative_tolerance
+            || magnitude < estimate.magnitude * 1e-6;
+        Ok(IntegralEstimate {
+            value: estimate.value,
+            error,
+            evaluations,
+            poorly_conditioned,
+        })
     })
 }
 
@@ -338,7 +422,8 @@ fn integrate_panel(
     scale_hint: Option<KalkFloat>,
     depth: u8,
     budget: &mut usize,
-) -> Result<Option<KalkValue>, KalkError> {
+    relative_tolerance: f64,
+) -> Result<Option<PanelEstimate>, KalkError> {
     let width = b.clone().sub_without_unit(a)?;
     let middle = a.clone().add_without_unit(&scale(width.clone(), 0.5)?)?;
     if same_point(&middle, a) || same_point(&middle, b) || *budget < 16 {
@@ -355,8 +440,16 @@ fn integrate_panel(
         scale_hint.unwrap_or_else(|| center_step(&width, 0.0))
     };
     if center.is_finite() {
-        if let Some(estimate) = tanh_sinh_panel(sample, a, b, &width, &center, &scale_hint, budget)?
-        {
+        if let Some(estimate) = tanh_sinh_panel(
+            sample,
+            a,
+            b,
+            &width,
+            &center,
+            &scale_hint,
+            budget,
+            relative_tolerance,
+        )? {
             return Ok(Some(estimate));
         }
     }
@@ -373,12 +466,19 @@ fn integrate_panel(
         Some(inherited.clone()),
         depth + 1,
         budget,
+        relative_tolerance,
     )?;
     if let Some(left) = left {
-        if let Some(right) =
-            integrate_panel(sample, &middle, b, Some(inherited), depth + 1, budget)?
-        {
-            return Ok(Some(left.add_without_unit(&right)?));
+        if let Some(right) = integrate_panel(
+            sample,
+            &middle,
+            b,
+            Some(inherited),
+            depth + 1,
+            budget,
+            relative_tolerance,
+        )? {
+            return Ok(Some(left.merge(right)?));
         }
     }
     Ok(None)
@@ -429,12 +529,16 @@ fn tanh_sinh_panel(
     center: &KalkValue,
     scale_hint: &KalkFloat,
     budget: &mut usize,
-) -> Result<Option<KalkValue>, KalkError> {
+    relative_tolerance: f64,
+) -> Result<Option<PanelEstimate>, KalkError> {
     let mut previous: Option<(KalkValue, KalkValue)> = None;
     let mut previous_extrapolated: Option<(KalkValue, KalkValue)> = None;
     let center_weight = std::f64::consts::FRAC_PI_4 * 0.5;
     let mut left = scale(center.clone(), center_weight)?;
     let mut right = left.clone();
+    // Weighted L1 mass, retained separately so cancellation inside a
+    // single half-panel still contributes to the condition warning.
+    let mut mass = norm(&left) * 2.0_f64;
     for level in 0..=9 {
         let h = 2.0f64.powi(-level);
         let stride = if level == 0 { 1 } else { 2 };
@@ -496,6 +600,7 @@ fn tanh_sinh_panel(
                 }
                 let term = scale(val, weight)?;
                 *tail = norm(&term);
+                mass += (*tail).clone();
                 *sum = sum.clone().add_without_unit(&term)?;
                 if t >= 4.5 {
                     let slot = if t < 5.1 {
@@ -549,18 +654,25 @@ fn tanh_sinh_panel(
                 let tolerance = max(
                     max(norm(&refined_left), norm(&refined_right)),
                     scale_hint.clone(),
-                ) * 1.25e-7;
+                ) * relative_tolerance;
+                let left_change = norm(&refined_left.clone().sub_without_unit(&old_left)?);
+                let right_change = norm(&refined_right.clone().sub_without_unit(&old_right)?);
                 if level >= 3
-                    && norm(&refined_left.clone().sub_without_unit(&old_left)?) <= tolerance
-                    && norm(&refined_right.clone().sub_without_unit(&old_right)?) <= tolerance
+                    && left_change <= tolerance
+                    && right_change <= tolerance
                     && left_error <= tolerance
                     && right_error <= tolerance
                 {
-                    return Ok(Some(
-                        refined_left
+                    // Products with complex widths mix the two components.
+                    let width_size = width.to_float().abs() + width.imaginary_to_float().abs();
+                    return Ok(Some(PanelEstimate {
+                        value: refined_left
                             .add_without_unit(&refined_right)?
                             .mul_without_unit(width)?,
-                    ));
+                        error: (max(left_change, left_error) + max(right_change, right_error))
+                            * width_size.clone(),
+                        magnitude: mass.clone() * h * width_size,
+                    }));
                 }
             }
         }

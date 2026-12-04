@@ -1,0 +1,23 @@
+Numbers and constants
+  i is the imaginary unit. pi (π), e, tau (τ), and phi (ϕ) are constants.
+  ans holds the previous calculator result.
+  Scientific notation: 1e-3. Binary, octal, hex: 0b1101, 0o15, 0xff.
+  A radix suffix is also valid: 1101_2 or 1101₂.
+
+Operators
+  ^ powers; ! factorial; % percent (50% is 0.5); mod signed remainder.
+  10+50% is 15. Use mod if a percent/remainder expression would be ambiguous.
+  and, or, not combine Boolean values. Comparisons may be chained: 1<2<3.
+
+Declarations and equations
+  x=3/4 defines a variable; f(x)=x^2 defines a function.
+  Piecewise: f(x)={-x if x<0; x otherwise}.
+  Put a nonlinear equation in parentheses to solve for its unknown, or use
+  roots(expr,x,a,b) to search an interval. Numeric checks do not prove all
+  roots were found.
+
+Arrays and units
+  [1,2,3] is a vector; [1,2;3,4] is a matrix.
+  Use v[[i]] or A[[i,j]] to index, starting at 1.
+  [n^2: 1<=n<=4] generates a vector from a bounded range.
+  Define units with unit km=m/1000, then enter 1000m to km.
