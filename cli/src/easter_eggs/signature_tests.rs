@@ -37,7 +37,7 @@ fn canvas_dot_order_matches_braille() {
     canvas.dot(0, 0);
     canvas.dot(1, 3);
     canvas.dot(2, 1);
-    assert_eq!(canvas.row(0, None), "⢁⠂");
+    assert_eq!(canvas.row(0, &[' '; 2]), "⢁⠂");
 }
 
 #[test]
@@ -48,9 +48,35 @@ fn frames_leave_time_to_follow_the_fourier_pen() {
     assert!(frames.len() >= 40);
     let first = &frames.first().unwrap().0;
     let last = &frames.last().unwrap().0;
-    assert!(first.contains("3 circles shown"));
-    assert!(first.contains("Pen tip (sum of all terms)"));
+    assert!(first.contains("One path: circles -> joints -> pen"));
+    assert!(first.contains(": remaining vectors   + pen"));
     assert!(first.contains('+'));
     assert!(!last.contains('+'));
     assert!(last.contains("128 Fourier terms"));
+}
+
+#[test]
+fn the_drawn_pen_is_the_tip_of_the_partial_chain_plus_remaining_terms() {
+    let trace = signature();
+    let mut view = trace.view;
+    let guides = Construction::at(&trace, 417);
+    guides.include_circles(&mut view);
+    let view = view.with_margin();
+    let expected = trace
+        .terms
+        .iter()
+        .skip(1 + SHOWN)
+        .fold(guides.joints[SHOWN], |sum, term| {
+            sum.add(
+                term.coefficient
+                    .rotate(TAU * f64::from(term.frequency) * phase(417)),
+            )
+        });
+    assert!(guides.pen.distance(expected) < 1e-12);
+
+    let ink = Canvas::new(WIDTH, HEIGHT);
+    let mut layer = vec![' '; WIDTH * HEIGHT];
+    guides.draw(&ink, &mut layer, view);
+    let (px, py) = ink.pixel(expected, view.low, view.high).unwrap();
+    assert_eq!(layer[(py / 4) * WIDTH + px / 2], '+');
 }

@@ -3,9 +3,9 @@ use std::f64::consts::TAU;
 const SAMPLE_COUNT: usize = 512;
 const TRACE_POINTS: usize = 960;
 const TERMS: usize = 128;
-const HEIGHT: usize = 10;
-const WHEEL_WIDTH: usize = 13;
-const INK_WIDTH: usize = 46;
+const HEIGHT: usize = 16;
+const WIDTH: usize = 60;
+const SHOWN: usize = 3;
 
 #[derive(Clone, Copy, Default)]
 struct Point {
@@ -246,15 +246,20 @@ impl Canvas {
         }
     }
 
-    fn row(&self, y: usize, pen: Option<(usize, usize)>) -> String {
-        self.cells[y * self.cols..(y + 1) * self.cols]
+    fn mark(&self, layer: &mut [char], point: Point, view: View, symbol: char) {
+        if let Some((x, y)) = self.pixel(point, view.low, view.high) {
+            layer[(y / 4) * self.cols + x / 2] = symbol;
+        }
+    }
+
+    fn row(&self, y: usize, layer: &[char]) -> String {
+        let start = y * self.cols;
+        self.cells[start..start + self.cols]
             .iter()
-            .enumerate()
-            .map(|(x, &mask)| {
-                if matches!(pen, Some((px, py)) if (px / 2, py / 4) == (x, y)) {
-                    '+'
-                } else if mask == 0 {
-                    ' '
+            .zip(&layer[start..start + self.cols])
+            .map(|(&mask, &guide)| {
+                if mask == 0 || matches!(guide, 'o' | '+' | '*' | ':') {
+                    guide
                 } else {
                     char::from_u32(0x2800 + u32::from(mask)).unwrap()
                 }
@@ -263,92 +268,167 @@ impl Canvas {
     }
 }
 
+#[derive(Clone, Copy)]
+struct View {
+    low: Point,
+    high: Point,
+}
+
+impl View {
+    fn include(&mut self, p: Point) {
+        self.low = Point::new(self.low.x.min(p.x), self.low.y.min(p.y));
+        self.high = Point::new(self.high.x.max(p.x), self.high.y.max(p.y));
+    }
+
+    fn with_margin(self) -> Self {
+        let center = self.low.add(self.high).scale(0.5);
+        let half = self.high.sub(self.low).scale(0.53);
+        // Plotting cells are about twice as tall as they are wide.
+        let aspect = WIDTH as f64 / (2 * HEIGHT) as f64;
+        let half = Point::new(half.x.max(half.y * aspect), half.y.max(half.x / aspect));
+        Self {
+            low: center.sub(half),
+            high: center.add(half),
+        }
+    }
+}
+
 struct Signature {
     terms: Vec<Term>,
     points: Vec<Point>,
-    low: Point,
-    high: Point,
+    view: View,
+}
+
+fn phase(sample: usize) -> f64 {
+    sample as f64 / (2 * TRACE_POINTS) as f64
 }
 
 fn signature() -> Signature {
     let terms = fourier(&sample_stroke(), 120, TERMS);
     // The first half-period writes the signature; the second retraces it.
     let points: Vec<_> = (0..=TRACE_POINTS)
-        .map(|j| evaluate(&terms, j as f64 / (2 * TRACE_POINTS) as f64))
+        .map(|sample| evaluate(&terms, phase(sample)))
         .collect();
-    let (low, high) = points
-        .iter()
-        .fold((points[0], points[0]), |(low, high), p| {
-            (
-                Point::new(low.x.min(p.x), low.y.min(p.y)),
-                Point::new(high.x.max(p.x), high.y.max(p.y)),
-            )
-        });
+    let mut view = View {
+        low: points[0],
+        high: points[0],
+    };
+    for &p in &points {
+        view.include(p);
+    }
     Signature {
         terms,
         points,
-        low,
-        high,
+        view,
     }
 }
 
-fn epicycles(terms: &[Term], t: f64) -> Canvas {
-    let mut wheels = Canvas::new(WHEEL_WIDTH, HEIGHT);
-    // Omit the translation, and show the three largest rotating terms.
-    let mut center = Point::default();
-    let range = terms[1..4]
-        .iter()
-        .map(|v| v.coefficient.distance(Point::default()))
-        .sum::<f64>()
-        * 1.04;
-    // Terminal cells are roughly twice as tall as they are wide.
-    let vertical = range * (2 * HEIGHT) as f64 / WHEEL_WIDTH as f64;
-    let low = Point::new(-range, -vertical);
-    let high = Point::new(range, vertical);
-    for term in &terms[1..4] {
-        let step = term.coefficient.rotate(TAU * f64::from(term.frequency) * t);
-        for j in 0..96 {
-            let p = center.add(term.coefficient.rotate(TAU * j as f64 / 96.0));
-            wheels.point(p, low, high);
+struct Construction {
+    joints: [Point; SHOWN + 1],
+    pen: Point,
+}
+
+impl Construction {
+    fn at(trace: &Signature, sample: usize) -> Self {
+        // Start at the constant Fourier term, then attach the largest
+        // rotating vectors head to tail. The pen uses this same sample of
+        // the full Fourier sum, not a second animated time parameter.
+        let mut joints = [trace.terms[0].coefficient; SHOWN + 1];
+        for (i, term) in trace.terms[1..=SHOWN].iter().enumerate() {
+            let arrow = term
+                .coefficient
+                .rotate(TAU * f64::from(term.frequency) * phase(sample));
+            joints[i + 1] = joints[i].add(arrow);
         }
-        for j in 0..=24 {
-            wheels.point(center.add(step.scale(j as f64 / 24.0)), low, high);
+        Self {
+            joints,
+            pen: trace.points[sample],
         }
-        center = center.add(step);
     }
-    wheels
+
+    fn include_circles(&self, view: &mut View) {
+        for pair in self.joints.windows(2) {
+            let radius = pair[0].distance(pair[1]);
+            let delta = Point::new(radius, radius);
+            view.include(pair[0].sub(delta));
+            view.include(pair[0].add(delta));
+        }
+    }
+
+    fn draw(&self, canvas: &Canvas, layer: &mut [char], view: View) {
+        let mut mark = |p, symbol| canvas.mark(layer, p, view, symbol);
+
+        // A ring marks where each arrow may point. Its center is the
+        // previous arrow's tip, not a separate origin.
+        for pair in self.joints.windows(2) {
+            let radius = pair[0].distance(pair[1]);
+            for i in 0..192 {
+                let v = Point::new(radius, 0.0).rotate(TAU * i as f64 / 192.0);
+                mark(pair[0].add(v), '·');
+            }
+        }
+        for pair in self.joints.windows(2) {
+            for i in 0..=96 {
+                mark(
+                    pair[0].add(pair[1].sub(pair[0]).scale(i as f64 / 96.0)),
+                    '*',
+                );
+            }
+        }
+
+        // Combine the smaller arrows into one dotted segment ending at the
+        // true pen. Rendering every tiny ring would obscure the signature.
+        let tail = self.joints[SHOWN];
+        for i in 0..=96 {
+            mark(tail.add(self.pen.sub(tail).scale(i as f64 / 96.0)), ':');
+        }
+        for &joint in &self.joints {
+            mark(joint, 'o');
+        }
+        mark(self.pen, '+');
+    }
 }
 
 pub(super) fn frames() -> Vec<(String, u64)> {
+    const STEPS: usize = 48;
     let trace = signature();
-    let mut ink = Canvas::new(INK_WIDTH, HEIGHT);
-    let count = 48;
+    let construction: Vec<_> = (0..=STEPS)
+        .map(|frame| Construction::at(&trace, TRACE_POINTS * frame / STEPS))
+        .collect();
+    // Keep a single viewport for both the geometry and the ink, so their
+    // positions match on every frame, including as the guides disappear.
+    let mut view = trace.view;
+    for frame in &construction {
+        frame.include_circles(&mut view);
+    }
+    let view = view.with_margin();
+    let mut ink = Canvas::new(WIDTH, HEIGHT);
     let mut last = 0;
-    (0..=count)
-        .map(|frame| {
-            let end = 1 + TRACE_POINTS * frame / count;
+    construction
+        .iter()
+        .enumerate()
+        .map(|(frame, guides)| {
+            let end = 1 + TRACE_POINTS * frame / STEPS;
             for &p in &trace.points[last..end] {
-                ink.point(p, trace.low, trace.high);
+                ink.point(p, view.low, view.high);
             }
             last = end;
-            let wheels = epicycles(&trace.terms, frame as f64 / (2 * count) as f64);
-            let pen = if frame < count {
-                ink.pixel(trace.points[end - 1], trace.low, trace.high)
+            let mut layer = vec![' '; WIDTH * HEIGHT];
+            let mut lines = Vec::with_capacity(HEIGHT + 3);
+            if frame < STEPS {
+                guides.draw(&ink, &mut layer, view);
+                lines.push("One path: circles -> joints -> pen".into());
             } else {
-                None
-            };
-            let mut lines = vec![format!(
-                "{:<width$}{}",
-                "3 circles shown",
-                "Pen tip (sum of all terms)",
-                width = WHEEL_WIDTH + 3,
-            )];
-            lines.extend(
-                (0..HEIGHT).map(|y| format!("{}   {}", wheels.row(y, None), ink.row(y, pen))),
-            );
+                lines.push(String::new());
+            }
+            lines.extend((0..HEIGHT).map(|y| ink.row(y, &layer)));
             lines.push(format!("vagabnd  /  {} Fourier terms", trace.terms.len()));
-            lines.push("Add the rotating arrows tip to tail. The sum moves the pen.".into());
-            (lines.join("\n"), if frame == count { 0 } else { 70 })
+            lines.push(if frame < STEPS {
+                "o joined arrows   : remaining vectors   + pen".into()
+            } else {
+                "The pen traces the sum of the rotating arrows.".into()
+            });
+            (lines.join("\n"), if frame == STEPS { 0 } else { 70 })
         })
         .collect()
 }
