@@ -31,8 +31,13 @@ fn hidden_commands_work_in_the_repl_without_ansi_animation() {
     assert!(!err.contains("Undefined"), "{}", err);
     assert!(out.contains("1729 = 1^3 + 12^3 = 9^3 + 10^3"), "{}", out);
     assert!(out.contains("exp(i*pi) + 1 = 0"), "{}", out);
-    assert!(out.contains("CARRIER LOST"), "{}", out);
-    assert!(out.contains("CALLSIGN   VAGABND"), "{}", out);
+    assert!(out.lines().any(|line| line.trim() == "03:17"), "{}", out);
+    assert!(out.lines().any(|line| line.trim() == "VAGABND"), "{}", out);
     assert_eq!(out.matches("VAGABND").count(), 1, "{}", out);
+    assert!(
+        !out.contains("CARRIER LOST") && !out.contains("CALLSIGN"),
+        "{}",
+        out
+    );
     assert!(!out.contains("\x1b[38;5;"), "{}", out);
 }

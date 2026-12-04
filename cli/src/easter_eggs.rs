@@ -70,9 +70,12 @@ fn draw(frames: Vec<(String, u64)>) -> io::Result<()> {
 fn accent(line: &str, colors: bool) -> &'static str {
     if !colors {
         ""
-    } else if line.contains("CARRIER LOST") {
+    } else if line.contains("CARRIER LOST") || line.contains("03:17") {
         "\x1b[38;5;214m"
     } else if line.contains("VAGABND")
+        || line.split_once("CALLSIGN").map_or(false, |(_, letters)| {
+            letters.bytes().any(|b| b.is_ascii_uppercase())
+        })
         || line.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
     {
         "\x1b[96m"
