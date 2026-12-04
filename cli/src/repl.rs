@@ -101,6 +101,10 @@ fn eval_repl(
     no_leading_equal: bool,
     raw: bool
 ) {
+    if crate::easter_eggs::run(input) {
+        return;
+    }
+
     if let Some(file_name) = input.strip_prefix("load ") {
         if let Some(file_path) = crate::get_input_file_by_name(file_name) {
             crate::load_input_file(&file_path, precision, parser);

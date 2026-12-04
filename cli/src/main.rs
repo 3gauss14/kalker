@@ -1,3 +1,4 @@
+mod easter_eggs;
 mod output;
 mod repl;
 
