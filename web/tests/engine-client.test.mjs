@@ -58,3 +58,25 @@ test('cancellation stops a pending worker and keeps new requests separate', asyn
     await assert.rejects(first, /cancelled.*reset/);
     assert.ok(workers[0].ended);
 });
+
+test('language follows the request without resetting the worker', async () => {
+    const { engine, workers } = fixture();
+    const first = engine.evaluate('help zeta', 10, 'ru');
+    workers[0].send({ type: 'ready' });
+    assert.equal(workers[0].messages[0].language, 'ru');
+    workers[0].send({ type: 'result', value: 'Справка' });
+    assert.equal(await first, 'Справка');
+    const second = engine.evaluate('help zeta', 10, 'en');
+    assert.equal(workers[0].messages[1].language, 'en');
+    workers[0].send({ type: 'result', value: 'Help' });
+    assert.equal(await second, 'Help');
+    assert.equal(workers.length, 1);
+    engine.dispose();
+});
+
+test('Russian cancellation explains that calculator state was reset', async () => {
+    const { engine } = fixture();
+    const pending = engine.evaluate('2+3', 10, 'ru');
+    engine.cancel();
+    await assert.rejects(pending, /Вычисление отменено.*сброшены/u);
+});

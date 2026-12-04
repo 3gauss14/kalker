@@ -1,3 +1,4 @@
+use crate::language::{active, russian, tr};
 use kalk::{
     calculation_result::CalculationResult,
     errors::KalkError,
@@ -41,7 +42,11 @@ pub fn evaluate(
         .map_err(|error| annotate(&trial, input, error))?;
     if let Some(result) = &mut result {
         if base != 10 && !result.set_radix(base) {
-            return Err("Base must be between 2 and 36.".into());
+            return Err(tr(
+                "Base must be between 2 and 36.",
+                "Основание должно быть от 2 до 36.",
+            )
+            .into());
         }
     }
     *parser = trial;
@@ -91,10 +96,13 @@ fn annotate(parser: &parser::Context, input: &str, error: KalkError) -> String {
             parser::function_offset(input, name),
             UnicodeWidthStr::width(name.as_str()).clamp(1, 16),
             if matches!(error, KalkError::UndefinedFn(_)) {
-                crate::help::suggest(name)
-                    .map(|name| format!("Did you mean `{name}`? Try `help {name}`."))
+                crate::help::suggest(name).map(|name| kalk::locale::suggestion(active(), name))
             } else {
-                Some(format!("Try `help {name}` for usage."))
+                Some(if russian() {
+                    format!("Синтаксис: `help {name}`.")
+                } else {
+                    format!("Try `help {name}` for usage.")
+                })
             },
         ),
         KalkError::UndefinedVar(variable) => parser::unresolved_call(input, variable)
@@ -103,9 +111,7 @@ fn annotate(parser: &parser::Context, input: &str, error: KalkError) -> String {
                     (
                         Some(offset),
                         UnicodeWidthStr::width(name.as_str()).clamp(1, 16),
-                        Some(format!(
-                            "Did you mean `{candidate}`? Try `help {candidate}`."
-                        )),
+                        Some(kalk::locale::suggestion(active(), candidate)),
                     )
                 })
             })
@@ -115,7 +121,7 @@ fn annotate(parser: &parser::Context, input: &str, error: KalkError) -> String {
         | KalkError::UnableToParseExpression => (parser.error_offset(), 1, None),
         _ => (None, 1, None),
     };
-    let mut text = error.to_string();
+    let mut text = error.localized(active());
     if let Some(offset) = offset {
         let mut lines = input.split('\n').enumerate();
         let mut remaining = offset;

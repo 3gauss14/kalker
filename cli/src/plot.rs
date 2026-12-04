@@ -1,3 +1,4 @@
+use crate::language::{active, tr};
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,11 +130,15 @@ fn render(
         let columns = viewport.0.min(72);
         let rows = viewport.1.min(22);
         if columns < 20 || rows < 8 {
-            return Err("Plot needs a terminal at least 20 columns by 8 rows.".into());
+            return Err(tr(
+                "Plot needs a terminal at least 20 columns by 8 rows.",
+                "Для графика нужно окно не меньше 20 столбцов и 8 строк.",
+            )
+            .into());
         }
         let (mut sampler, lo, hi) =
             parser::prepare_plot(parser, expression, variable, lo, hi, precision)
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| error.localized(active()))?;
         let n = 4 * columns + 1;
         let mut points = Vec::with_capacity(n);
         let mut first_error = None;
@@ -142,7 +147,11 @@ fn render(
                 .saturating_duration_since(Instant::now())
                 .as_millis();
             if time_left == 0 {
-                return Err("Plot timed out; try a simpler expression.".into());
+                return Err(tr(
+                    "Plot timed out; try a simpler expression.",
+                    "Превышено время построения графика. Попробуй упростить выражение.",
+                )
+                .into());
             }
             let t = i as f64 / (n - 1) as f64;
             let parameter = interpolate(lo, hi, t);
@@ -151,28 +160,38 @@ fn render(
                 Ok((real, imaginary)) if imaginary == 0.0 => Some((parameter, real)),
                 Ok(_) => {
                     first_error.get_or_insert_with(|| {
-                        "Expected real values; use plotc for a complex trajectory.".into()
+                        tr("Expected real values; use plotc for a complex trajectory.","Ожидаются действительные значения. Для комплексной траектории используй plotc.").into()
                     });
                     None
                 }
                 Err(error) => {
                     match error {
                         kalk::errors::KalkError::TimedOut => {
-                            return Err("Plot timed out; try a simpler expression.".into());
+                            return Err(tr(
+                                "Plot timed out; try a simpler expression.",
+                                "Превышено время построения графика. Попробуй упростить выражение.",
+                            )
+                            .into());
                         }
-                        kalk::errors::KalkError::Interrupted => return Err(error.to_string()),
+                        kalk::errors::KalkError::Interrupted => {
+                            return Err(error.localized(active()))
+                        }
                         _ => {}
                     }
-                    first_error.get_or_insert_with(|| error.to_string());
+                    first_error.get_or_insert_with(|| error.localized(active()));
                     None
                 }
             };
             points.push(sample);
         }
         if points.iter().all(Option::is_none) {
-            return Err(
-                first_error.unwrap_or_else(|| "No plottable values in this interval.".into())
-            );
+            return Err(first_error.unwrap_or_else(|| {
+                tr(
+                    "No plottable values in this interval.",
+                    "На этом отрезке нет значений для построения графика.",
+                )
+                .into()
+            }));
         }
         let x = if parametric {
             Range::from_points(points.iter().flatten().map(|point| point.0))
@@ -216,12 +235,18 @@ fn interpolate(lo: f64, hi: f64, t: f64) -> f64 {
 }
 
 fn arguments(input: &str) -> Result<[&str; 4], String> {
-    const USAGE: &str =
-        "Use plot(expression, variable, min, max) or plotc(expression, variable, min, max).";
+    let usage = tr(
+        "Use plot(expression, variable, min, max) or plotc(expression, variable, min, max).",
+        "Формат: plot(expression, variable, min, max) или plotc(expression, variable, min, max).",
+    );
     if input.len() > 1024 || input.chars().any(|c| c.is_control() && c != '\t') {
-        return Err("Plot expects one command no longer than 1024 bytes.".into());
+        return Err(tr(
+            "Plot expects one command no longer than 1024 bytes.",
+            "Команда построения графика должна быть не длиннее 1024 байт.",
+        )
+        .into());
     }
-    let input = input.strip_suffix(')').ok_or(USAGE)?;
+    let input = input.strip_suffix(')').ok_or(usage)?;
     let mut args = [""; 4];
     let mut closing = Vec::new();
     let mut start = 0;
@@ -241,32 +266,36 @@ fn arguments(input: &str) -> Result<[&str; 4], String> {
             '|' => Some('|'),
             ')' | ']' | '⟧' | '}' | '⌉' | '⌋' => {
                 if closing.pop() != Some(ch) {
-                    return Err(USAGE.into());
+                    return Err(usage.into());
                 }
                 None
             }
             ',' if closing.is_empty() => {
                 if count == 3 {
-                    return Err(USAGE.into());
+                    return Err(usage.into());
                 }
                 args[count] = input[start..pos].trim();
                 count += 1;
                 start = pos + 1;
                 None
             }
-            ';' => return Err(USAGE.into()),
+            ';' => return Err(usage.into()),
             _ => None,
         };
         if let Some(close) = close {
             closing.push(close);
             if closing.len() > 32 {
-                return Err("Plot expression is nested too deeply.".into());
+                return Err(tr(
+                    "Plot expression is nested too deeply.",
+                    "Слишком глубокая вложенность в выражении для графика.",
+                )
+                .into());
             }
         }
     }
     args[3] = input[start..].trim();
     if count != 3 || !closing.is_empty() || args.iter().any(|arg| arg.is_empty()) {
-        Err(USAGE.into())
+        Err(usage.into())
     } else {
         Ok(args)
     }

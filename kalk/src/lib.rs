@@ -12,6 +12,7 @@ mod interpreter;
 mod inverter;
 pub mod kalk_value;
 mod lexer;
+pub mod locale;
 mod numerical;
 pub mod parser;
 mod prelude;

@@ -1,7 +1,9 @@
+use crate::language::{active, russian, set, tr};
 use crate::output;
 use crate::output::print_err;
 use ansi_term::Colour::{self, Cyan};
 use kalk::kalk_value::ScientificNotationFormat;
+use kalk::locale::Locale;
 use kalk::parser;
 use lazy_static::lazy_static;
 use regex::Captures;
@@ -64,7 +66,10 @@ pub fn start(
         println!("kalker");
         println!(
             "{}",
-            ansi_term::Color::Fixed(246).paint("Type 'help' for instructions.")
+            ansi_term::Color::Fixed(246).paint(tr(
+                "Type 'help' for instructions.",
+                "Введи help для справки."
+            ))
         );
     }
 
@@ -126,7 +131,7 @@ fn eval_repl(
     let _evaluation = crate::interrupt::Evaluation::begin();
     let input = input.trim();
     if let Some(query) = help_query(input) {
-        println!("{}", crate::help::render(query));
+        println!("{}", crate::help::render_for(query, active()));
         return Ok(());
     }
     let bare_vagabnd = input == "vagabnd" && !parser.has_variable("vagabnd");
@@ -147,29 +152,46 @@ fn eval_repl(
             print!("\x1B[2J");
             return Ok(());
         }
+        ":lang" => {
+            let lang = Locale::from_tag(arg).ok_or("Языки / Languages: :lang ru, :lang en")?;
+            set(lang);
+            println!(
+                "{}",
+                tr("Interface language: English.", "Язык интерфейса: русский.")
+            );
+            return Ok(());
+        }
         ":why" if arg.is_empty() => {
             println!(
                 "{}",
-                repl.last
-                    .as_ref()
-                    .map_or_else(|| "No previous result.".into(), |r| r.explanation())
+                repl.last.as_ref().map_or_else(
+                    || tr("No previous result.", "Предыдущего результата пока нет.").into(),
+                    |r| r.explanation_language(active().tag())
+                )
             );
             return Ok(());
         }
         ":format" => {
-            repl.style =
-                output::Style::parse(arg).ok_or("Usage: :format pretty|raw|json|latex|markdown")?;
+            repl.style = output::Style::parse(arg).ok_or(tr(
+                "Usage: :format pretty|raw|json|latex|markdown",
+                "Формат: :format pretty|raw|json|latex|markdown",
+            ))?;
             return Ok(());
         }
         ":digits" => {
-            let digits = arg.parse().map_err(|_| "Usage: :digits N")?;
+            let digits = arg
+                .parse()
+                .map_err(|_| tr("Usage: :digits N", "Формат: :digits N"))?;
             repl.precision = crate::digit_precision(digits)?;
             return Ok(());
         }
         ":timeout" => {
-            let millis: u32 = arg
-                .parse()
-                .map_err(|_| "Usage: :timeout MS (0 disables the limit)")?;
+            let millis: u32 = arg.parse().map_err(|_| {
+                tr(
+                    "Usage: :timeout MS (0 disables the limit)",
+                    "Формат: :timeout MS (0 отключает лимит)",
+                )
+            })?;
             let limit = if millis == 0 { None } else { Some(millis) };
             *parser = parser.fork().set_timeout(limit);
             repl.initial = repl.initial.fork().set_timeout(limit);
@@ -177,7 +199,7 @@ fn eval_repl(
         }
         ":save" => {
             repl.session.save(arg)?;
-            println!("Saved session: {arg}");
+            println!("{} {arg}", tr("Saved session:", "Сессия сохранена:"));
             return Ok(());
         }
         ":load" => {
@@ -193,7 +215,7 @@ fn eval_repl(
             *parser = candidate;
             repl.session = restored;
             repl.last = last;
-            println!("Loaded session: {arg}");
+            println!("{} {arg}", tr("Loaded session:", "Сессия загружена:"));
             return Ok(());
         }
         ":run" => {
@@ -206,8 +228,13 @@ fn eval_repl(
             );
         }
         "load" if !arg.is_empty() => {
-            let file = crate::get_input_file_by_name(arg)
-                .ok_or_else(|| format!("Unable to find '{arg}'"))?;
+            let file = crate::get_input_file_by_name(arg).ok_or_else(|| {
+                if russian() {
+                    format!("Не удалось найти «{arg}»")
+                } else {
+                    format!("Unable to find '{arg}'")
+                }
+            })?;
             let source = crate::session::read_source(std::path::Path::new(&file))?;
             let source = crate::session::uncomment(&source);
             output::evaluate(parser, &source, repl.precision, repl.base)?;
@@ -219,18 +246,33 @@ fn eval_repl(
                 .parse::<u8>()
                 .ok()
                 .filter(|x| (2..=36).contains(x))
-                .ok_or("Invalid number base. Expected an integer between 2 and 36.")?;
+                .ok_or(tr(
+                    "Invalid number base. Expected an integer between 2 and 36.",
+                    "Основание системы счисления должно быть целым числом от 2 до 36.",
+                ))?;
             return Ok(());
         }
         "mode" => {
             repl.mode = match arg {
                 "normal" => ScientificNotationFormat::Normal,
                 "eng" => ScientificNotationFormat::Engineering,
-                _ => return Err("Invalid mode. Use `mode normal` or `mode eng`.".into()),
+                _ => {
+                    return Err(tr(
+                        "Invalid mode. Use `mode normal` or `mode eng`.",
+                        "Недопустимый режим. Используй `mode normal` или `mode eng`.",
+                    )
+                    .into())
+                }
             };
             return Ok(());
         }
-        _ if cmd.starts_with(':') => return Err(format!("Unknown command: {cmd}. Try help.")),
+        _ if cmd.starts_with(':') => {
+            return Err(if russian() {
+                format!("Неизвестная команда: {cmd}. Введи help.")
+            } else {
+                format!("Unknown command: {cmd}. Try help.")
+            })
+        }
         _ => {}
     }
     evaluate(repl, parser, input, no_leading_equal)

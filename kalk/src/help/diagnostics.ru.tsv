@@ -1,0 +1,125 @@
+number	число
+boolean	логическое значение
+vector	вектор
+matrix	матрица
+addition	сложение
+subtraction	вычитание
+multiplication	умножение
+division	деление
+vector operation	операция с векторами
+Assertion failed.	Утверждение не выполнено.
+assert expects a Boolean condition.	Функции assert требуется логическое условие.
+Expected a variable name, such as x	Требуется имя переменной, например x.
+Root diagnostics require a real, unitless scalar expression	Для проверки корня нужно действительное скалярное выражение без единиц измерения.
+Root check step must be positive, real and finite	Шаг проверки корня должен быть положительным, действительным и конечным.
+Could not estimate a finite slope at this point; try another step	Не удалось оценить конечную производную. Попробуй другой шаг.
+Target width is below the available numeric resolution	Заданная ширина меньше доступного численного разрешения.
+Root search stopped at the evaluation limit; search a smaller interval or use a coarser grid	Поиск корней достиг лимита вычислений. Сузь интервал или укрупни сетку.
+Adjacent grid points round to the same value; use a coarser grid or higher precision	Соседние точки сетки округляются одинаково. Укрупни сетку или повысь точность.
+Root search had no finite samples on this interval	На этом интервале не найдено ни одного конечного значения.
+All grid samples are zero; isolated roots cannot be identified	Во всех точках сетки получен ноль. Выделить отдельные корни нельзя.
+a variable for each function parameter	переменная для каждого параметра функции
+distinct, unprimed function parameters	различные имена параметров без штриха
+a plot variable name, such as x	имя переменной графика, например x
+a plot variable name, not a reserved name	незарезервированное имя переменной графика
+finite, increasing plot bounds	конечные и возрастающие границы графика
+one plot expression without assignments	одно выражение для графика без присваиваний
+one plot expression without equations	одно выражение для графика без уравнений
+one plot expression	одно выражение для графика
+one plot expression without assignments or equations	одно выражение для графика без присваиваний и уравнений
+a finite, representable plot value	конечное значение, отображаемое на графике
+a scalar number to plot	скалярное значение для графика
+Expected numeric data	Требуются числовые данные.
+Could not resolve a finite derivative; the derivative may not exist at this point	Не удалось вычислить конечную производную. Возможно, в этой точке она не существует.
+Integration requires finite, unitless scalar endpoints	Границы интегрирования должны быть конечными скалярами без единиц измерения.
+Integral did not converge; it may be divergent or too difficult to resolve	Интегрирование не сошлось. Возможно, интеграл расходится или его трудно оценить численно.
+Integral did not converge within its evaluation budget	Интегрирование не сошлось за отведённое число вычислений.
+No convergent root found from the initial guess	Не удалось найти корень с заданным начальным приближением.
+Expected the same nonzero number of equations and unknowns	Число уравнений и неизвестных должно совпадать и быть ненулевым.
+Iteration did not produce finite unknowns	На очередном шаге получены неконечные значения неизвестных.
+The system must have real, finite residuals	Невязки системы должны быть действительными и конечными.
+Singular Jacobian	Вырожденная матрица Якоби.
+Iteration limit reached without convergence	Достигнут предел числа итераций без сходимости.
+a numeric sum/product term	числовое слагаемое или множитель
+a positive, unitless integer index	положительный целочисленный индекс без единиц измерения
+an exact integer between -(2^53 - 1) and 2^53 - 1	точное целое число от −(2^53−1) до 2^53−1
+a nonzero integer	ненулевое целое число
+a nonnegative exponent	неотрицательный показатель степени
+a positive modulus	положительный модуль
+a finite number	конечное число
+zeta has a pole at 1	У дзета-функции полюс в точке 1.
+zeta approximation requires Re(s) >= -4 and |Im(s)| <= 128	Для численного вычисления дзета-функции требуется Re(s) ≥ −4 и |Im(s)| ≤ 128.
+a finite real number	конечное действительное число
+a non-empty matrix	непустая матрица
+row-operation trace too large; use rref instead	Список преобразований строк слишком велик. Используй rref.
+non-finite intermediate in row reduction	При преобразовании строк получено неконечное промежуточное значение.
+inverse requires a square matrix	Для обращения требуется квадратная матрица.
+matrix is singular at the current precision	Матрица вырождена при текущей точности вычислений.
+non-finite intermediate while computing the residual	При вычислении невязки получено неконечное промежуточное значение.
+linear system is inconsistent (no solutions)	Линейная система несовместна: решений нет.
+a scalar minor requires a square matrix	Для вычисления минора нужна квадратная матрица.
+non-finite intermediate in minor	При вычислении минора получено неконечное промежуточное значение.
+minor is outside the representable range	Значение минора вышло за численный диапазон.
+more columns than rows; the columns are linearly dependent	Столбцов больше, чем строк, поэтому столбцы линейно зависимы.
+the columns are linearly dependent	Столбцы линейно зависимы.
+the columns are linearly dependent at the current precision	Столбцы линейно зависимы при текущей точности.
+statistic is outside the numeric range	Результат статистического вычисления вышел за численный диапазон.
+a probability from 0 to 1	вероятность от 0 до 1
+vectors of the same length	векторы одинаковой длины
+nonnegative weights	неотрицательные веса
+at least one positive weight	хотя бы один положительный вес
+correlation requires both vectors to have nonzero variance	Для корреляции дисперсия каждого вектора должна быть ненулевой.
+gamma result is outside the numeric range	Значение гамма-функции вышло за численный диапазон.
+pi_hex cannot resolve this digit with its fixed-point precision	Точности pi_hex недостаточно для вычисления этой цифры.
+a finite real argument	конечный действительный аргумент
+non-finite result	Получен неконечный результат.
+clamp requires its lower bound <= its upper bound	Нижняя граница clamp должна быть не больше верхней.
+a numerator no larger than 2^53 - 1 in magnitude	числитель с модулем не больше 2^53−1
+a nonempty real vector	непустой действительный вектор
+finite real vector components	конечные действительные компоненты вектора
+vectors of the same dimension	векторы одинаковой размерности
+vector result is not finite	Векторный результат содержит неконечное значение.
+operation is undefined for a zero vector	Операция не определена для нулевого вектора.
+two three-dimensional vectors	два трёхмерных вектора
+a signed 32-bit integer	знаковое 32-битное целое число
+gamma has a pole at this argument	В этой точке у гамма-функции полюс.
+a shift count between -31 and 31	число разрядов сдвига от −31 до 31
+a Gaussian integer with components of magnitude <= 2^53 - 1	гауссово целое с компонентами не больше 2^53−1 по модулю
+Gaussian integer exceeds the exact binary64 range	Гауссово целое выходит за диапазон точных целых binary64.
+the root index must not be zero	Показатель корня не может быть нулём.
+a nonempty square matrix	непустая квадратная матрица
+finite numeric matrix entries	конечные числовые элементы матрицы
+a nonnegative integer <= 2^53 - 1	неотрицательное целое число не больше 2^53−1
+a selection size no greater than the population	размер выборки не больше числа элементов
+at most 1,000,000 multiplicative factors	не более 1 000 000 множителей
+combinatorial result is outside the numeric range	Комбинаторный результат вышел за численный диапазон.
+a real number other than NaN	действительное число, отличное от NaN
+an integer branch from -1024 to 1024	целый номер ветви от −1024 до 1024
+a finite argument representable in binary64	конечный аргумент, представимый в binary64
+only the principal Lambert W branch is defined at zero	Для нуля определена только главная ветвь функции Ламберта W.
+Lambert W did not converge on the requested branch	Вычисление функции Ламберта W на указанной ветви не сошлось.
+erfinv requires -1 < x < 1	Функция erfinv требует −1<x<1.
+could not bracket zeta zero	Не удалось выделить интервал с нулём дзета-функции.
+zeta zero failed the residual check	Кандидат в нули дзета-функции не прошёл проверку невязки.
+a unitless integer exponent from 0 to 4294967295	целый показатель без единиц измерения от 0 до 4294967295
+a square matrix	квадратная матрица
+a non-empty rectangular matrix	непустая прямоугольная матрица
+a finite scalar number	конечное скалярное число
+could not build Gauss--Legendre nodes	Не удалось построить узлы Гаусса — Лежандра.
+Exact arithmetic evaluated the written digits as integers or reduced fractions, without rounding intermediate operations.	Вычисление выполнено точно: целые и дроби не округлялись на промежуточных шагах.
+The numerical backend evaluated this expression; no exact form was proven for this result.	Результат получен численно. Точная форма не установлена.
+This result has no exact scalar form to display.	Для этого результата нет точной скалярной формы.
+Perfect-square factors were extracted from the nonnegative rational radicand.	Из неотрицательного рационального числа под корнем вынесены полные квадраты.
+The exact form follows from the Bernoulli-number formula for this integer zeta argument.	Точная форма получена по формуле с числами Бернулли для этого целого аргумента дзета-функции.
+The exact form is a standard identity for this integer Dirichlet beta argument.	Точная форма получена по тождеству для бета-функции Дирихле при этом целом аргументе.
+An exact dilogarithm identity at 1 or -1 was used.	Использовано точное тождество для дилогарифма в точке 1 или −1.
+The argument is an exact special angle in the current angle unit; its trigonometric identity gives this form.	Аргумент является точным табличным углом в выбранной единице измерения. Результат получен по тригонометрическому тождеству.
+The exponential/logarithmic identity applies on the real branch for this argument.	Для этого аргумента тождество для экспоненты или логарифма верно на действительной ветви.
+Exact symbolic rules were applied to the written expression.	К выражению применены точные символьные правила.
+Exact symbolic rules were applied to the written expression, using only supported identities and arithmetic.	Точная форма получена с помощью поддерживаемых тождеств и арифметики.
+Target tolerance must be a real number from 1e-12 through 1e-2	Целевая погрешность должна быть действительным числом от 1e-12 до 1e-2.
+Evaluation budget must be an integer from 32 through 500000	Лимит вычислений должен быть целым числом от 32 до 500000.
+Root check point must be real and finite	Точка проверки корня должна быть действительной и конечной.
+Root search requires finite, unitless real endpoints and a < b	Границы поиска должны быть конечными действительными числами без единиц измерения, причём a<b.
+Grid size must be an integer from 8 through 4096	Размер сетки должен быть целым числом от 8 до 4096.
+abs(x) <= 2^53 - 1	модуль x не больше 2^53−1

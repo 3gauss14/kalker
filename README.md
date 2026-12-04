@@ -159,6 +159,17 @@ Use the CLI's `--raw` option to print the underlying numeric result without
 pretty rounding. `--precision` selects the working number of bits without
 implicitly enabling raw output.
 
+## Русский язык / Russian UI
+
+* Запуск на русском: `kalker --lang ru` или `kalker --lang ru "help zeta"`.
+* Во время работы: `:lang ru`; возврат к английскому: `:lang en`.
+* Для выбора русского по умолчанию задай переменную окружения `KALKER_LANG=ru`.
+* В вебе и мобильной сборке выбери **Русский** в меню языка. Если настройки
+  ещё нет, используется язык браузера; выбор сохраняется локально.
+* `help матрицы` и `help search система уравнений` ищут по-русски.
+  Имена функций, команды, формат чисел и JSON не меняются.
+  Отдельные системные ошибки могут содержать исходный текст ОС.
+
 ## Interactive guide and reproducible calculations
 
 Type `help` for the short guide, `help matrix` for a category,

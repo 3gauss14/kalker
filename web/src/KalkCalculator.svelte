@@ -1,9 +1,10 @@
 <svelte:options tag="kalk-calculator" />
 
 <script lang="ts">
-    import { onDestroy, tick } from "svelte";
+    import { onDestroy, onMount, tick } from "svelte";
     import "./ConsoleLine.svelte";
     import { baseCommand, tokenize } from "./repl-input.mjs";
+    import { normalizeLanguage, text } from "./language.mjs";
     import { createEngineClient } from "./engine-client.mjs";
 
     const engine = createEngineClient(
@@ -49,6 +50,21 @@
     let inputElement: HTMLTextAreaElement;
     let inputText = "";
     let currentBase = 10;
+    let language = "en";
+    const languageKey = "kalker.interfaceLanguage";
+    onMount(() => {
+        let saved: string | null = null;
+        try { saved = localStorage.getItem(languageKey); } catch { /* storage may be disabled */ }
+        language = normalizeLanguage(saved ?? navigator.language);
+    });
+
+    function chooseLanguage(tag: string) {
+        language = normalizeLanguage(tag);
+        try { localStorage.setItem(languageKey, language); } catch { /* session choice still works */ }
+    }
+    function saveLanguage(event: Event) {
+        chooseLanguage((event.currentTarget as HTMLSelectElement).value);
+    }
     let busy = false;
     let destroyed = false;
     onDestroy(() => {
@@ -122,15 +138,24 @@
         outputLines = [...outputLines, submitted];
         let output: OutputLine | undefined;
         const radix = baseCommand(input);
-        if (radix === null) {
-            output = { text: "Invalid base. Use an integer between 2 and 36.", kind: "error" };
+        const languageCommand = /^:lang(?:\s+(.*))?$/u.exec(command);
+        if (languageCommand) {
+            const tag = languageCommand[1]?.trim().toLowerCase();
+            if (tag === "ru" || tag === "en") {
+                chooseLanguage(tag);
+                output = { text: text(language, "Interface language: English.", "Язык интерфейса: русский."), kind: "help" };
+            } else {
+                output = { text: text(language, "Use :lang ru or :lang en.", "Используй :lang ru или :lang en."), kind: "error" };
+            }
+        } else if (radix === null) {
+            output = { text: text(language, "Invalid base. Use an integer between 2 and 36.", "Основание системы счисления должно быть целым числом от 2 до 36."), kind: "error" };
         } else if (radix !== undefined) {
             currentBase = radix;
         } else {
             busy = true;
             try {
-                const text: string | undefined = await engine.evaluate(input, currentBase);
-                if (text !== undefined) output = { text, kind: /^(?::?help)(?:\s|$)/u.test(command) ? "help" : "result" };
+                const response: string | undefined = await engine.evaluate(input, currentBase, language);
+                if (response !== undefined) output = { text: response, kind: /^(?::?help)(?:\s|$)/u.test(command) ? "help" : "result" };
             } catch (error) {
                 output = { text: error instanceof Error ? error.message : String(error), kind: "error" };
             } finally {
@@ -198,14 +223,22 @@
 
 </script>
 
-<div class="calculator">
+<div class="calculator" lang={language}>
+    <label class="language-switch">
+        {text(language, "Language", "Язык")}
+        <select bind:value={language} on:change={saveLanguage}>
+            <option value="en" lang="en">English</option>
+            <option value="ru" lang="ru">Русский</option>
+        </select>
+    </label>
     <p class="precision-note">
-        Web and mobile: 64-bit floats (about 15–16 significant digits).
-        The desktop CLI supports adjustable precision, but some special functions use
-        double precision on all platforms.
+        {text(language,
+            "Web and mobile: 64-bit floats (about 15–16 significant digits). The desktop CLI supports adjustable precision, but some special functions use double precision on all platforms.",
+            "Веб и мобильная версия: 64-битные числа (около 15–16 значащих цифр). В терминале точность настраивается, но некоторые специальные функции везде ограничены двойной точностью.")}
     </p>
     <section class="output" bind:this={outputElement}>
         <slot />
+        <console-line><span>{text(language, "Type help for instructions.", "Введи help для справки.")}</span></console-line>
         {#each outputLines as line}
             <console-line byuser={line.kind === "input"}>
                 {#if line.kind === "input"}
@@ -232,7 +265,7 @@
             <textarea
                 class="input"
                 placeholder={hinttext}
-                aria-label="Calculator input"
+                aria-label={text(language, "Calculator input", "Поле ввода калькулятора")}
                 autocomplete="off"
                 autocorrect="off"
                 autocapitalize="off"
@@ -246,7 +279,7 @@
     </section>
     {#if busy}
         <div class="calculation-status" role="status">
-            Calculating… <button on:click={() => engine.cancel()}>Cancel</button>
+            {text(language, "Calculating…", "Вычисляю…")} <button on:click={() => engine.cancel()}>{text(language, "Cancel", "Отменить")}</button>
         </div>
     {/if}
     {#if buttonpanel}

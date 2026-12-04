@@ -29,9 +29,9 @@ const ready = next();
 runInContext(await readFile(new URL(worker, build), "utf-8"), realm);
 assert.equal((await ready).type, "ready");
 
-async function calc(input, base = 10) {
+async function calc(input, base = 10, language = "en") {
     const result = next();
-    realm.onmessage({ data: { input, base } });
+    realm.onmessage({ data: { input, base, language } });
     return result;
 }
 
@@ -45,4 +45,9 @@ assert.match((await calc("help zeta")).value, /zeta\(2\)/u);
 assert.match((await calc("help solve")).value, /linsolve/u);
 assert.match((await calc("ztea(2)")).error, /help zeta/u);
 assert.match((await calc(":why")).value, /Exact arithmetic/u);
+assert.match((await calc("help zeta", 10, "ru")).value, /Дзета-функция Римана/u);
+assert.match((await calc("help система уравнений", 10, "ru")).value, /linsolve/u);
+assert.match((await calc("ztea(2)", 10, "ru")).error, /Возможно, имелось в виду/u);
+assert.match((await calc(":why", 10, "ru")).value, /Вычисление выполнено точно/u);
+assert.match((await calc("help zeta", 10, "en")).value, /Riemann/u);
 console.log("Production worker evaluated fork functions, multiline input, and retained variables.");

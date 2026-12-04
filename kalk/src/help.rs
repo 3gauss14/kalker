@@ -1,6 +1,7 @@
 //! Built-in function reference and discovery. Keep example expressions and
 //! canonical names stable; the messages live in a separate language catalogue.
 
+use crate::locale::Locale;
 use std::fmt::Write;
 
 const FUNCTIONS: &str = include_str!("help/functions.en.tsv");
@@ -65,6 +66,45 @@ lazy_static::lazy_static! {
     }).collect();
 }
 
+lazy_static::lazy_static! {
+    static ref RU_ENTRIES: Vec<Entry> = {
+        let translations: std::collections::HashMap<_, _> =
+            rows(include_str!("help/functions.ru.tsv"), 3)
+                .map(|r| (r[0], (r[1], r[2]))).collect();
+        ENTRIES.iter().map(|en| {
+            let (keywords, description) = translations.get(en.name).copied()
+                .unwrap_or((en.keywords, en.description));
+            Entry { category: en.category, name: en.name, aliases: en.aliases,
+                signature: en.signature, keywords, description, example: en.example }
+        }).collect()
+    };
+    static ref RU_CATEGORIES: Vec<Category> = {
+        let translations: std::collections::HashMap<_, _> =
+            rows(include_str!("help/categories.ru.tsv"), 4)
+                .map(|r| (r[0], (r[1], r[2], r[3]))).collect();
+        CATEGORY_LIST.iter().map(|en| {
+            let (title, keywords, summary) = translations.get(en.id).copied()
+                .unwrap_or((en.title, en.keywords, en.summary));
+            Category { id: en.id, title, keywords, summary, example: en.example }
+        }).collect()
+    };
+}
+
+fn entries(locale: Locale) -> &'static [Entry] {
+    if locale == Locale::Russian {
+        &RU_ENTRIES
+    } else {
+        &ENTRIES
+    }
+}
+fn categories(locale: Locale) -> &'static [Category] {
+    if locale == Locale::Russian {
+        &RU_CATEGORIES
+    } else {
+        &CATEGORY_LIST
+    }
+}
+
 fn normalized(input: &str) -> String {
     input.trim().to_lowercase()
 }
@@ -91,11 +131,12 @@ fn display_query(input: &str) -> String {
         .collect()
 }
 
-fn category_match(query: &str) -> Option<&'static Category> {
-    CATEGORY_LIST.iter().find(|category| {
+fn category_match(query: &str, locale: Locale) -> Option<&'static Category> {
+    categories(locale).iter().find(|category| {
         let title = normalized(category.title);
         query == category.id
             || query == title
+            || (locale == Locale::Russian && query == "матрицы" && category.id == "matrix")
             || (query.len() >= 4
                 && (title
                     .strip_prefix(query)
@@ -112,43 +153,72 @@ fn entry_match(query: &str) -> Option<&'static Entry> {
         .find(|entry| entry.names().any(|name| normalized(name) == query))
 }
 
-fn entry_text(entry: &Entry) -> String {
+fn entry_text(entry: &Entry, locale: Locale) -> String {
     let mut result = format!("{}\n{}", entry.signature, entry.description);
     if !entry.aliases.is_empty() {
-        let _ = write!(result, "\nAliases: {}", entry.aliases.replace(',', ", "));
+        let _ = write!(
+            result,
+            "\n{} {}",
+            locale.text("Aliases:", "Псевдонимы:"),
+            entry.aliases.replace(',', ", ")
+        );
     }
-    let _ = write!(result, "\nExample: {}", entry.example);
+    let _ = write!(
+        result,
+        "\n{} {}",
+        locale.text("Example:", "Пример:"),
+        entry.example
+    );
     result
 }
 
-fn category_text(category: &Category) -> String {
+fn category_text(category: &Category, locale: Locale) -> String {
     let mut result = format!(
-        "{}\n{}\nExample: {}",
-        category.title, category.summary, category.example
+        "{}\n{}\n{} {}",
+        category.title,
+        category.summary,
+        locale.text("Example:", "Пример:"),
+        category.example
     );
     if category.id == "syntax" {
-        let _ = write!(result, "\n\n{}", include_str!("help/syntax.en.txt").trim());
+        let _ = write!(
+            result,
+            "\n\n{}",
+            locale
+                .text(
+                    include_str!("help/syntax.en.txt"),
+                    include_str!("help/syntax.ru.txt")
+                )
+                .trim()
+        );
     }
-    for entry in ENTRIES.iter().filter(|entry| entry.category == category.id) {
+    for entry in entries(locale)
+        .iter()
+        .filter(|entry| entry.category == category.id)
+    {
         let _ = write!(result, "\n  {:<39} {}", entry.signature, entry.description);
     }
     result
 }
 
-fn overview() -> String {
+fn overview(locale: Locale) -> String {
     let mut result = format!(
         "Kalker help ({} built-in functions)\n\nUse help <function>, help <category>, or help search <keywords>.\nExamples: help zeta, help matrices, help search gaussian elimination.\nUse help all for the function index or help commands for REPL commands.\n\nCategories:",
         ENTRIES.len()
     );
-    for category in CATEGORY_LIST.iter() {
+    if locale == Locale::Russian {
+        result = format!("Справка Kalker ({} встроенных функций)\n\nВведи help <функция>, help <раздел> или help search <слова>.\nПримеры: help zeta, help матрицы, help search система уравнений.\nhelp all покажет список функций, help commands — команды.\n\nРазделы:", ENTRIES.len());
+    }
+    for category in categories(locale) {
         let _ = write!(result, "\n  {:<12} {}", category.id, category.title);
     }
     result
 }
 
-fn all_names() -> String {
-    let mut result = String::from("Built-in function index");
-    for category in CATEGORY_LIST.iter() {
+fn all_names(locale: Locale) -> String {
+    let mut result =
+        String::from(locale.text("Built-in function index", "Указатель встроенных функций"));
+    for category in categories(locale) {
         let names = ENTRIES
             .iter()
             .filter(|entry| entry.category == category.id)
@@ -163,10 +233,20 @@ fn all_names() -> String {
 
 /// Search by calculator names, aliases, descriptions, categories and
 /// mathematical concepts that may not be present in the function name.
-pub(crate) fn search(query: &str) -> Vec<&'static Entry> {
+#[cfg(test)]
+fn search(query: &str) -> Vec<&'static Entry> {
+    search_for(query, Locale::English)
+}
+
+fn search_for(query: &str, locale: Locale) -> Vec<&'static Entry> {
     let input = normalized(query);
     let query_words: Vec<_> = words(&input)
-        .filter(|word| !matches!(*word, "the" | "a" | "an" | "to" | "for" | "of" | "how"))
+        .filter(|word| {
+            !matches!(
+                *word,
+                "the" | "a" | "an" | "to" | "for" | "of" | "how" | "как" | "для" | "и" | "по"
+            )
+        })
         .take(16)
         .collect();
     if query_words.is_empty() {
@@ -183,13 +263,20 @@ pub(crate) fn search(query: &str) -> Vec<&'static Entry> {
         }
     }
 
-    let mut scored: Vec<_> = ENTRIES
+    let mut scored: Vec<_> = entries(locale)
         .iter()
         .filter_map(|entry| {
             let names = normalized(&entry.names().collect::<Vec<_>>().join(" "));
             let keywords = normalized(entry.keywords);
             let description = normalized(entry.description);
-            let category = CATEGORY_LIST
+            let original = if locale == Locale::Russian {
+                entry_match(&normalized(entry.name))
+                    .map(|e| normalized(e.keywords))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let category = categories(locale)
                 .iter()
                 .find(|item| item.id == entry.category)?;
             let category_terms = normalized(&format!(
@@ -199,6 +286,7 @@ pub(crate) fn search(query: &str) -> Vec<&'static Entry> {
             let (matches, score) = query_words.iter().fold((0, 0), |(matches, score), word| {
                 let found = (match_score(&names, word) * 12)
                     .max(match_score(&keywords, word) * 7)
+                    .max(match_score(&original, word) * 7)
                     .max(match_score(&description, word) * 4)
                     .max(match_score(&category_terms, word));
                 (matches + usize::from(found > 0), score + found)
@@ -315,6 +403,15 @@ pub fn suggest(name: &str) -> Option<&'static str> {
 /// Render one exact topic, the overview, or a ranked help-search result.
 #[wasm_bindgen::prelude::wasm_bindgen(js_name = helpText)]
 pub fn render(query: &str) -> String {
+    render_for(query, Locale::English)
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen(js_name = localizedHelpText)]
+pub fn render_language(query: &str, tag: &str) -> String {
+    render_for(query, Locale::from_tag(tag).unwrap_or_default())
+}
+
+pub fn render_for(query: &str, locale: Locale) -> String {
     let shown = display_query(query);
     let normalized_query = normalized(&shown);
     let (query, forced_search) = normalized_query
@@ -328,43 +425,77 @@ pub fn render(query: &str) -> String {
         // "matrix" is both a category and a function. With parentheses the
         // user is unambiguously asking for the function's signature.
         if query == "matrix" && !explicit_function {
-            if let Some(category) = category_match(query) {
-                return category_text(category);
+            if let Some(category) = category_match(query, locale) {
+                return category_text(category, locale);
             }
         }
         match query {
-            "" => return overview(),
-            "all" => return all_names(),
-            "commands" => return include_str!("help/commands.en.txt").trim().to_string(),
+            "" => return overview(locale),
+            "all" => return all_names(locale),
+            "commands" => {
+                return locale
+                    .text(
+                        include_str!("help/commands.en.txt"),
+                        include_str!("help/commands.ru.txt"),
+                    )
+                    .trim()
+                    .to_string()
+            }
             "plot" => {
+                if locale == Locale::Russian {
+                    return "plot(expr, variable, min, max)\nГрафик действительной функции в терминале.\nПример: plot(sin(x), x, -pi, pi)".into();
+                }
                 return "plot(expr, variable, min, max)
 Draw a real function in the terminal.
 Example: plot(sin(x), x, -pi, pi)"
-                    .into()
+                    .into();
             }
             "plotc" => {
+                if locale == Locale::Russian {
+                    return "plotc(expr, parameter, min, max)\nТраектория на комплексной плоскости в терминале.\nПример: plotc(exp(i*t), t, 0, 2*pi)".into();
+                }
                 return "plotc(expr, parameter, min, max)
 Draw a complex-valued path in the terminal.
 Example: plotc(exp(i*t), t, 0, 2*pi)"
-                    .into()
+                    .into();
             }
             "search" => {
+                if locale == Locale::Russian {
+                    return "Введи help search <слова>. Например: help search система уравнений."
+                        .into();
+                }
                 return "Use help search <keywords>, for example help search gaussian elimination."
-                    .into()
+                    .into();
             }
             _ => {}
         }
-        if let Some(entry) = entry_match(query) {
-            return entry_text(entry);
+        if let Some(entry) = entries(locale)
+            .iter()
+            .find(|e| e.names().any(|name| normalized(name) == query))
+        {
+            return entry_text(entry, locale);
         }
-        if let Some(category) = category_match(query) {
-            return category_text(category);
+        if let Some(category) = category_match(query, locale) {
+            return category_text(category, locale);
         }
     }
 
-    let results = search(query);
+    let results = search_for(query, locale);
     if results.is_empty() {
         let suggestions = typo_suggestions(query);
+        if locale == Locale::Russian {
+            if suggestions.is_empty() {
+                return format!(
+                    "По запросу «{}» ничего не найдено. Попробуй help или help search <слова>.",
+                    shown.trim()
+                );
+            }
+            return format!(
+                "По запросу «{}» ничего не найдено. Возможно, имелось в виду: {}.",
+                shown.trim(),
+                suggestions.join(", ")
+            );
+        }
         if suggestions.is_empty() {
             return format!(
                 "No help results for \"{}\". Try help or help search <keywords>.",
@@ -378,18 +509,29 @@ Example: plotc(exp(i*t), t, 0, 2*pi)"
         );
     }
 
-    let mut result = format!("Help results for \"{}\":", shown.trim());
+    let mut result = if locale == Locale::Russian {
+        format!("Результаты по запросу «{}»:", shown.trim())
+    } else {
+        format!("Help results for \"{}\":", shown.trim())
+    };
     for entry in results.iter().take(8) {
         let _ = write!(result, "\n  {:<28} {}", entry.name, entry.description);
     }
     if results.len() > 8 {
         let _ = write!(
             result,
-            "\n  … {} more; narrow the search to see them.",
-            results.len() - 8
+            "\n  … {} {}.",
+            results.len() - 8,
+            locale.text(
+                "more; narrow the search to see them",
+                "других совпадений; уточни запрос"
+            )
         );
     }
-    result.push_str("\nUse help <function> for syntax and a runnable example.");
+    result.push_str(locale.text(
+        "\nUse help <function> for syntax and a runnable example.",
+        "\nКоманда help <функция> покажет синтаксис и рабочий пример.",
+    ));
     result
 }
 
@@ -408,6 +550,32 @@ mod tests {
         )
     }
     use std::collections::BTreeSet;
+
+    #[test]
+    fn russian_catalogue_covers_the_canonical_inventory_and_searches_in_both_languages() {
+        let translated: Vec<_> = rows(include_str!("help/functions.ru.tsv"), 3).collect();
+        assert_eq!(translated.len(), ENTRIES.len());
+        let keys: BTreeSet<_> = translated.iter().map(|r| r[0]).collect();
+        assert_eq!(keys, ENTRIES.iter().map(|e| e.name).collect());
+        for (en, ru) in ENTRIES.iter().zip(RU_ENTRIES.iter()) {
+            assert_eq!(en.name, ru.name);
+            assert_eq!(en.signature, ru.signature);
+            assert_eq!(en.example, ru.example);
+            assert!(
+                ru.description.chars().any(|c| ('А'..='я').contains(&c)),
+                "{}",
+                ru.name
+            );
+        }
+        let ru = Locale::Russian;
+        assert!(render_for("zeta", ru).contains("Дзета-функция Римана"));
+        assert!(render_for("zeta", ru).contains("zeta(2)"));
+        assert!(render_for("матрицы", ru).contains("linsolve"));
+        assert!(render_for("система уравнений", ru).contains("linsolve"));
+        assert!(render_for("solve", ru).contains("linsolve"));
+        assert!(render_for("commands", ru).contains(":lang ru"));
+        assert!(render("zeta").contains("Riemann"));
+    }
 
     #[test]
     fn exact_aliases_categories_search_and_typos() {

@@ -92,6 +92,17 @@ impl Context {
     #[wasm_bindgen(js_name = evaluate)]
     #[cfg(not(feature = "rug"))]
     pub fn js_eval(&mut self, input: &str) -> Result<Option<CalculationResult>, JsValue> {
+        self.js_eval_language(input, "en")
+    }
+
+    #[wasm_bindgen(js_name = evaluateLocalized)]
+    #[cfg(not(feature = "rug"))]
+    pub fn js_eval_language(
+        &mut self,
+        input: &str,
+        tag: &str,
+    ) -> Result<Option<CalculationResult>, JsValue> {
+        let locale = crate::locale::Locale::from_tag(tag).unwrap_or_default();
         let mut trial = self.fork();
         match eval(&mut trial, input) {
             Ok(result) => {
@@ -105,10 +116,11 @@ impl Context {
                         .and_then(|(name, _)| crate::help::suggest(&name)),
                     _ => None,
                 };
-                let message = candidate.map_or_else(
-                    || err.to_string(),
-                    |name| format!("{err} Did you mean `{name}`? Try `help {name}`."),
-                );
+                let mut message = err.localized(locale);
+                if let Some(name) = candidate {
+                    message.push(' ');
+                    message.push_str(&crate::locale::suggestion(locale, name));
+                }
                 Err(message.into())
             }
         }

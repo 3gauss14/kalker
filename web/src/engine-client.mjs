@@ -1,9 +1,12 @@
+import { text } from "./language.mjs";
 /** One persistent worker per calculator, discarded if it stops responding. */
 export function createEngineClient(makeWorker, computationLimit = 5_000, startupLimit = 15_000) {
     let worker;
     let ready = false;
     let pending;
     let timer;
+
+    const localized = (en, ru) => text(pending?.request.language, en, ru);
 
     function reset(message) {
         clearTimeout(timer);
@@ -19,13 +22,13 @@ export function createEngineClient(makeWorker, computationLimit = 5_000, startup
     function dispatch() {
         clearTimeout(timer);
         timer = setTimeout(
-            () => reset("Calculation timed out. Calculator variables and functions were reset."),
+            () => reset(localized("Calculation timed out. Calculator variables and functions were reset.", "Превышено время вычисления. Переменные и функции сброшены.")),
             computationLimit
         );
         try {
             worker.postMessage(pending.request);
         } catch {
-            reset("Could not start the calculation. Calculator variables and functions were reset.");
+            reset(localized("Could not start the calculation. Calculator variables and functions were reset.", "Не удалось начать вычисление. Переменные и функции сброшены."));
         }
     }
 
@@ -38,7 +41,7 @@ export function createEngineClient(makeWorker, computationLimit = 5_000, startup
                 ready = true;
                 if (pending) dispatch();
             } else if (data.type === "startup-error") {
-                reset(`Could not load the calculator: ${data.error}`);
+                reset(`${localized("Could not load the calculator", "Не удалось загрузить калькулятор")}: ${data.error}`);
             } else if (data.type === "result" && pending) {
                 clearTimeout(timer);
                 const active = pending;
@@ -49,37 +52,37 @@ export function createEngineClient(makeWorker, computationLimit = 5_000, startup
         };
         current.onerror = () => {
             if (worker === current) {
-                reset("Calculator worker stopped. Calculator variables and functions were reset.");
+                reset(localized("Calculator worker stopped. Calculator variables and functions were reset.", "Процесс вычисления остановился. Переменные и функции сброшены."));
             }
         };
         current.onmessageerror = current.onerror;
         timer = setTimeout(
-            () => reset("Calculator startup timed out. Try running the calculation again."),
+            () => reset(localized("Calculator startup timed out. Try running the calculation again.", "Калькулятор не успел запуститься. Попробуй вычислить ещё раз.")),
             startupLimit
         );
     }
 
     return {
-        evaluate(input, base) {
+        evaluate(input, base, language) {
             return new Promise((resolve, reject) => {
                 if (pending) {
-                    reject(new Error("A calculation is already running."));
+                    reject(new Error(text(language, "A calculation is already running.", "Вычисление уже выполняется.")));
                     return;
                 }
-                pending = { request: { input, base }, resolve, reject };
+                pending = { request: language ? { input, base, language } : { input, base }, resolve, reject };
                 try {
                     if (!worker) initialize();
                     else if (ready) dispatch();
                 } catch {
-                    reset("Could not start the calculator worker.");
+                    reset(localized("Could not start the calculator worker.", "Не удалось запустить процесс вычисления."));
                 }
             });
         },
         cancel() {
-            if (pending) reset("Calculation cancelled. Calculator variables and functions were reset.");
+            if (pending) reset(localized("Calculation cancelled. Calculator variables and functions were reset.", "Вычисление отменено. Переменные и функции сброшены."));
         },
         dispose() {
-            reset("Calculator closed.");
+            reset(localized("Calculator closed.", "Калькулятор закрыт."));
         },
     };
 }

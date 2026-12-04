@@ -109,6 +109,15 @@ impl CalculationResult {
         }
     }
 
+    #[wasm_bindgen(js_name = localizedExplanation)]
+    pub fn explanation_language(&self, tag: &str) -> String {
+        if crate::locale::Locale::from_tag(tag) == Some(crate::locale::Locale::Russian) {
+            crate::locale::detail_ru(&self.explanation()).into_owned()
+        } else {
+            self.explanation()
+        }
+    }
+
     #[allow(dead_code)]
     pub(crate) fn get_value(self) -> KalkValue {
         self.value

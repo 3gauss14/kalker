@@ -98,3 +98,65 @@ impl std::fmt::Display for KalkError {
         }
     }
 }
+
+impl KalkError {
+    /// Localize a diagnostic without changing the machine-facing Display representation.
+    pub fn localized(&self, locale: crate::locale::Locale) -> String {
+        if locale == crate::locale::Locale::English {
+            return self.to_string();
+        }
+        let detail = crate::locale::detail_ru;
+        match self {
+            Self::CannotIndexByImaginary => "Индекс не может быть мнимым числом.".into(),
+            Self::CannotShiftByImaginary => "Сдвиг не может быть мнимым числом.".into(),
+            Self::CanOnlyIndexX => "По индексу можно обращаться только к векторам и матрицам.".into(),
+            Self::Expected(s) => format!("Ожидается: {}.", detail(s)),
+            Self::ExpectedDx => "Укажи переменную дифференциалом: например, integrate(0, 1, x, dx). Если нужно, заключи выражение перед dx в скобки.".into(),
+            Self::ExpectedIf => "Ожидается if, затем условие.".into(),
+            Self::ExpectedReal => "Ожидается действительное число без мнимой части.".into(),
+            Self::IncompatibleTypesForOperation(op,a,b) => format!("Несовместимые типы для операции «{}»: {} и {}.", detail(op), detail(a), detail(b)),
+            Self::IncompatibleVectorsMatrixes => "Несовместимые размеры векторов или матриц.".into(),
+            Self::IncompatibleDimensions(a,b) => format!("Несовместимые размеры: {} и {}.", detail(a), detail(b)),
+            Self::IncorrectAmountOfArguments(expected, name, got) => format!("Число аргументов функции {name}: ожидается {expected}, передано {got}."),
+            Self::IncorrectAmountOfIndexes(expected, got) => format!("Число индексов: ожидается {expected}, передано {got}."),
+            Self::ItemOfIndexDoesNotExist(i) => format!("Элемента с индексом ⟦{}⟧ нет.", i.iter().map(usize::to_string).collect::<Vec<_>>().join(", ")),
+            Self::InconsistentColumnWidths => "Все строки матрицы должны иметь одинаковую длину.".into(),
+            Self::InvalidBase | Self::UnrecognizedBase => "Недопустимое основание системы счисления.".into(),
+            Self::InvalidComprehension(s) => format!("Ошибка генератора вектора: {}.", detail(s)),
+            Self::InvalidNumberLiteral(s) => format!("Неверная запись числа: «{s}»."),
+            Self::InvalidOperator => "Недопустимый оператор.".into(),
+            Self::InvalidUnit => "Недопустимая или несовместимая единица измерения.".into(),
+            Self::StackOverflow => "Превышена допустимая глубина рекурсии.".into(),
+            Self::TimedOut => "Превышен лимит времени вычисления.".into(),
+            Self::Interrupted => "Вычисление отменено.".into(),
+            Self::VariableReferencesItself => "Переменная ссылается на саму себя.".into(),
+            Self::PiecewiseConditionsAreFalse => "Ни одно условие кусочной функции не выполнено.".into(),
+            Self::EvaluationError(s) => format!("Ошибка вычисления: {}", detail(s)),
+            Self::UnexpectedToken(got, expected) => {
+                let name = |kind: &TokenKind| match kind {
+                    TokenKind::Eof => "конец ввода".to_owned(),
+                    TokenKind::Newline => "конец строки".to_owned(),
+                    TokenKind::Unknown => "неизвестный символ".to_owned(),
+                    TokenKind::OpenParenthesis => "(".to_owned(), TokenKind::ClosedParenthesis => ")".to_owned(),
+                    TokenKind::OpenBracket => "[".to_owned(), TokenKind::ClosedBracket => "]".to_owned(),
+                    TokenKind::OpenBrace => "{".to_owned(), TokenKind::ClosedBrace => "}".to_owned(),
+                    TokenKind::Comma => ",".to_owned(), TokenKind::Semicolon => ";".to_owned(),
+                    TokenKind::Identifier => "имя".to_owned(), TokenKind::Literal => "число".to_owned(),
+                    _ => format!("{kind:?}"),
+                };
+                match expected {
+                    Some(wanted) => format!("Получено «{}», ожидалось «{}».", name(got), name(wanted)),
+                    None => format!("Неожиданный токен: «{}».", name(got)),
+                }
+            }
+            Self::UnexpectedType(got,wanted) => format!("Получен тип «{}», ожидалось: {}.", detail(got), wanted.iter().map(|t| detail(t)).collect::<Vec<_>>().join(", ")),
+            Self::UndefinedFn(n) => format!("Неизвестная функция: «{n}»."),
+            Self::UndefinedVar(n) => format!("Неизвестная переменная: «{n}»."),
+            Self::UnableToInvert(s) => format!("Не удалось обратить выражение: {}.", detail(s)),
+            Self::UnableToSolveEquation(s) => format!("Не удалось решить уравнение: {}.", detail(s)),
+            Self::UnableToOverrideConstant(n) => format!("Нельзя переопределить константу «{n}»."),
+            Self::UnableToParseExpression => "Не удалось разобрать выражение.".into(),
+            Self::Unknown | Self::WasStmt(_) => "Неизвестная ошибка.".into(),
+        }
+    }
+}

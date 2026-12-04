@@ -1,6 +1,7 @@
 REPL commands
 
   :help [topic]                  Open a function, category, or this guide.
+  :lang ru                       Switch the interface language (:lang en switches back).
   :help search <keywords>        Find functions by mathematical concept.
   :save NAME                     Save the current calculator session as a named snapshot.
   :load NAME                     Restore a named session snapshot.
