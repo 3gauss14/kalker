@@ -73,12 +73,9 @@ fn draw(frames: Vec<signal::Frame>) -> io::Result<()> {
 fn accent(line: &str, colors: bool) -> &'static str {
     if !colors {
         ""
-    } else if line.contains("CARRIER LOST") || line.contains("03:17") {
+    } else if line.contains("CHANNEL CLOSED") || line.contains("03:17") {
         "\x1b[38;5;214m"
     } else if line.contains("VAGABND")
-        || line.split_once("CALLSIGN").map_or(false, |(_, letters)| {
-            letters.bytes().any(|b| b.is_ascii_uppercase())
-        })
         || line.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
     {
         "\x1b[96m"
@@ -99,6 +96,20 @@ fn write_row(out: &mut Vec<u8>, line: &str, colors: bool, quiet: bool) -> io::Re
             }
         }
         return write!(out, "\r{DIM}{line}\x1b[0m\x1b[K");
+    }
+    if colors {
+        if let Some((encoded, decoded)) = line.split_once(signal::READOUT_DIVIDER) {
+            let letters = if decoded.bytes().any(|b| b.is_ascii_uppercase()) {
+                "\x1b[96m"
+            } else {
+                "\x1b[38;5;240m"
+            };
+            return write!(
+                out,
+                "\r\x1b[38;5;110m{encoded}\x1b[0m{}{letters}{decoded}\x1b[0m\x1b[K",
+                signal::READOUT_DIVIDER,
+            );
+        }
     }
     let accent = accent(line, colors);
     if accent.is_empty() {
@@ -173,16 +184,16 @@ mod tests {
 
     #[test]
     fn scene_colors_reset_without_affecting_uncolored_frames() {
-        let lines = ["CALLSIGN   VAGABND", "CARRIER LOST"];
+        let lines = ["CALLSIGN   VAGABND", "CHANNEL CLOSED"];
         let color = frame_patch(&[], &lines, true, (false, false)).unwrap();
         assert_eq!(
             color,
-            b"\r\x1b[96mCALLSIGN   VAGABND\x1b[0m\x1b[K\r\n\r\x1b[38;5;214mCARRIER LOST\x1b[0m\x1b[K\r\n"
+            b"\r\x1b[96mCALLSIGN   VAGABND\x1b[0m\x1b[K\r\n\r\x1b[38;5;214mCHANNEL CLOSED\x1b[0m\x1b[K\r\n"
         );
         let plain = frame_patch(&[], &lines, false, (false, false)).unwrap();
         assert_eq!(
             plain,
-            b"\rCALLSIGN   VAGABND\x1b[K\r\n\rCARRIER LOST\x1b[K\r\n"
+            b"\rCALLSIGN   VAGABND\x1b[K\r\n\rCHANNEL CLOSED\x1b[K\r\n"
         );
     }
 
@@ -206,5 +217,14 @@ mod tests {
         assert!(frame_patch(&lines, &lines, false, (false, true))
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn live_readout_colors_bytes_and_decoded_letters_separately() {
+        let line = [" 56 41 ··  │  VA·····"];
+        let patch = frame_patch(&[], &line, true, (false, false)).unwrap();
+        let patch = String::from_utf8(patch).unwrap();
+        assert!(patch.contains("\x1b[38;5;110m 56 41 ··\x1b[0m"));
+        assert!(patch.contains("\x1b[96mVA·····\x1b[0m"));
     }
 }

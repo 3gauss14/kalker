@@ -46,7 +46,7 @@ fn hidden_commands_work_in_the_repl_without_ansi_animation() {
     assert_eq!(out.matches("VAGABND").count(), 1, "{}", out);
     assert_eq!(out.matches('┼').count(), 7, "{}", out);
     assert!(
-        !out.contains("CARRIER LOST") && !out.contains("CALLSIGN"),
+        !out.contains("CHANNEL CLOSED") && !out.contains("56 41"),
         "{}",
         out
     );
