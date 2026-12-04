@@ -227,22 +227,33 @@ impl Canvas {
         self.cells[(y / 4) * self.cols + x / 2] |= MASK[y % 4][x % 2];
     }
 
-    fn point(&mut self, p: Point, low: Point, high: Point) {
+    fn pixel(&self, p: Point, low: Point, high: Point) -> Option<(usize, usize)> {
         let x = (p.x - low.x) / (high.x - low.x);
         let y = (high.y - p.y) / (high.y - low.y);
         if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
-            self.dot(
+            Some((
                 (x * (2 * self.cols - 1) as f64).round() as usize,
                 (y * (4 * self.rows - 1) as f64).round() as usize,
-            );
+            ))
+        } else {
+            None
         }
     }
 
-    fn row(&self, y: usize) -> String {
+    fn point(&mut self, p: Point, low: Point, high: Point) {
+        if let Some((x, y)) = self.pixel(p, low, high) {
+            self.dot(x, y);
+        }
+    }
+
+    fn row(&self, y: usize, pen: Option<(usize, usize)>) -> String {
         self.cells[y * self.cols..(y + 1) * self.cols]
             .iter()
-            .map(|&mask| {
-                if mask == 0 {
+            .enumerate()
+            .map(|(x, &mask)| {
+                if matches!(pen, Some((px, py)) if (px / 2, py / 4) == (x, y)) {
+                    '+'
+                } else if mask == 0 {
                     ' '
                 } else {
                     char::from_u32(0x2800 + u32::from(mask)).unwrap()
@@ -290,8 +301,10 @@ fn epicycles(terms: &[Term], t: f64) -> Canvas {
         .map(|v| v.coefficient.distance(Point::default()))
         .sum::<f64>()
         * 1.04;
-    let low = Point::new(-range, -range);
-    let high = Point::new(range, range);
+    // Terminal cells are roughly twice as tall as they are wide.
+    let vertical = range * (2 * HEIGHT) as f64 / WHEEL_WIDTH as f64;
+    let low = Point::new(-range, -vertical);
+    let high = Point::new(range, vertical);
     for term in &terms[1..4] {
         let step = term.coefficient.rotate(TAU * f64::from(term.frequency) * t);
         for j in 0..96 {
@@ -309,9 +322,9 @@ fn epicycles(terms: &[Term], t: f64) -> Canvas {
 pub(super) fn frames() -> Vec<(String, u64)> {
     let trace = signature();
     let mut ink = Canvas::new(INK_WIDTH, HEIGHT);
-    let count = 24;
+    let count = 48;
     let mut last = 0;
-    (1..=count)
+    (0..=count)
         .map(|frame| {
             let end = 1 + TRACE_POINTS * frame / count;
             for &p in &trace.points[last..end] {
@@ -319,11 +332,23 @@ pub(super) fn frames() -> Vec<(String, u64)> {
             }
             last = end;
             let wheels = epicycles(&trace.terms, frame as f64 / (2 * count) as f64);
-            let mut lines: Vec<_> = (0..HEIGHT)
-                .map(|y| format!("{}   {}", wheels.row(y), ink.row(y)))
-                .collect();
+            let pen = if frame < count {
+                ink.pixel(trace.points[end - 1], trace.low, trace.high)
+            } else {
+                None
+            };
+            let mut lines = vec![format!(
+                "{:<width$}{}",
+                "3 circles shown",
+                "Pen tip (sum of all terms)",
+                width = WHEEL_WIDTH + 3,
+            )];
+            lines.extend(
+                (0..HEIGHT).map(|y| format!("{}   {}", wheels.row(y, None), ink.row(y, pen))),
+            );
             lines.push(format!("vagabnd  /  {} Fourier terms", trace.terms.len()));
-            (lines.join("\n"), if frame == count { 0 } else { 41 })
+            lines.push("Add the rotating arrows tip to tail. The sum moves the pen.".into());
+            (lines.join("\n"), if frame == count { 0 } else { 70 })
         })
         .collect()
 }

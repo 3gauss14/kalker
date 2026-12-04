@@ -37,5 +37,20 @@ fn canvas_dot_order_matches_braille() {
     canvas.dot(0, 0);
     canvas.dot(1, 3);
     canvas.dot(2, 1);
-    assert_eq!(canvas.row(0), "⢁⠂");
+    assert_eq!(canvas.row(0, None), "⢁⠂");
+}
+
+#[test]
+fn frames_leave_time_to_follow_the_fourier_pen() {
+    let frames = frames();
+    let elapsed = frames.iter().map(|(_, duration)| *duration).sum::<u64>();
+    assert!((3_000..=4_000).contains(&elapsed), "{} ms", elapsed);
+    assert!(frames.len() >= 40);
+    let first = &frames.first().unwrap().0;
+    let last = &frames.last().unwrap().0;
+    assert!(first.contains("3 circles shown"));
+    assert!(first.contains("Pen tip (sum of all terms)"));
+    assert!(first.contains('+'));
+    assert!(!last.contains('+'));
+    assert!(last.contains("128 Fourier terms"));
 }

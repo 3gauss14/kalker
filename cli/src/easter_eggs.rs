@@ -5,20 +5,14 @@ use std::{
     time::Duration,
 };
 
-mod fractal;
 mod scholars;
 mod signature;
-mod stars;
-mod train;
 
 pub(super) fn run(input: &str) -> bool {
     let result = match input.trim() {
         "ramanujan" => writeln!(io::stdout().lock(), "{}", scholars::RAMANUJAN),
         "euler" => writeln!(io::stdout().lock(), "{}", scholars::EULER),
         "vagabnd" => draw(signature::frames()),
-        "vagabnd fractal" => draw(fractal::frames()),
-        "vagabnd stars" => draw(stars::frames()),
-        "vagabnd train" => draw(train::frames()),
         _ => return false,
     };
     if let Err(error) = result {

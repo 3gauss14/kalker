@@ -21,7 +21,7 @@ fn hidden_commands_work_in_the_repl_without_ansi_animation() {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"ramanujan\neuler\nvagabnd\nvagabnd fractal\nvagabnd stars\nvagabnd train\n")
+        .write_all(b"ramanujan\neuler\nvagabnd\n")
         .unwrap();
     let result = child.wait_with_output().unwrap();
     let _ = std::fs::remove_dir_all(&app_dirs);
@@ -32,7 +32,7 @@ fn hidden_commands_work_in_the_repl_without_ansi_animation() {
     assert!(out.contains("1729 = 1^3 + 12^3 = 9^3 + 10^3"), "{}", out);
     assert!(out.contains("exp(i*pi) + 1 = 0"), "{}", out);
     assert!(
-        out.matches("vagabnd").count() >= 4 && out.contains("Fourier"),
+        out.contains("vagabnd") && out.contains("Fourier"),
         "{}",
         out
     );
