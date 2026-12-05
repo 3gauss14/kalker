@@ -193,10 +193,15 @@ fn category_match(query: &str, locale: Locale) -> Option<&'static Category> {
     })
 }
 
+fn entry_name_matches(entry: &Entry, query: &str) -> bool {
+    entry.names().any(|name| normalized(name) == query)
+        || crate::text_utils::FUNCTION_GLYPHS
+            .iter()
+            .any(|&(canonical, glyph)| entry.name == canonical && normalized(glyph) == query)
+}
+
 fn entry_match(query: &str) -> Option<&'static Entry> {
-    ENTRIES
-        .iter()
-        .find(|entry| entry.names().any(|name| normalized(name) == query))
+    ENTRIES.iter().find(|entry| entry_name_matches(entry, query))
 }
 
 /// Canonical call syntax for editor and REPL hints.
@@ -206,12 +211,17 @@ pub fn signature(name: &str) -> Option<&'static str> {
 
 fn entry_text(entry: &Entry, locale: Locale) -> String {
     let mut result = format!("{}\n{}", entry.signature, entry.description);
-    if !entry.aliases.is_empty() {
+    let alias = crate::text_utils::FUNCTION_GLYPHS
+        .iter()
+        .find_map(|&(canonical, glyph)| (canonical == entry.name).then_some(glyph));
+    if alias.is_some() || !entry.aliases.is_empty() {
+        let aliases = entry.aliases.split(',').map(str::trim).filter(|s| !s.is_empty())
+            .chain(alias).collect::<Vec<_>>().join(", ");
         let _ = write!(
             result,
             "\n{} {}",
             locale.text("Aliases:", "Псевдонимы:"),
-            entry.aliases.replace(',', ", ")
+            aliases
         );
     }
     let _ = write!(
@@ -291,6 +301,9 @@ fn search(query: &str) -> Vec<&'static Entry> {
 
 fn search_for(query: &str, locale: Locale) -> Vec<&'static Entry> {
     let input = normalized(query);
+    if crate::text_utils::FUNCTION_GLYPHS.iter().any(|&(_, glyph)| normalized(glyph) == input) {
+        return entries(locale).iter().filter(|entry| entry_name_matches(entry, &input)).collect();
+    }
     let query_words: Vec<_> = words(&input)
         .filter(|word| {
             !matches!(
@@ -502,7 +515,7 @@ pub fn render_for(query: &str, locale: Locale) -> String {
         let topic = topic.trim().strip_suffix("()").unwrap_or(topic.trim());
         if let Some(entry) = entries(locale)
             .iter()
-            .find(|entry| entry.names().any(|name| normalized(name) == topic))
+            .find(|entry| entry_name_matches(entry, topic))
         {
             let mut shown = entry_text(entry, locale);
             if let Some([focused, applied]) = EXAMPLES.get(entry.name) {
@@ -592,7 +605,7 @@ Example: plotc(exp(i*t), t, 0, 2*pi)"
         }
         if let Some(entry) = entries(locale)
             .iter()
-            .find(|e| e.names().any(|name| normalized(name) == query))
+            .find(|entry| entry_name_matches(entry, query))
         {
             let mut shown = entry_text(entry, locale);
             let related = match entry.name {

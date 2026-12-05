@@ -64,3 +64,34 @@ fn mode_prefixes_and_bound_egg_names_are_calculator_identifiers() {
     }
     assert!(!stdout.contains("CHANNEL CLOSED"));
 }
+
+#[test]
+fn mathematical_function_glyphs_match_ascii_names() {
+    fn output(expression: &str) -> String {
+        let result = Command::new(env!("CARGO_BIN_EXE_kalker"))
+            .arg(expression)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{expression}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap()
+    }
+    for (ascii, symbol) in [
+        ("zeta(2)", "ζ(2)"),
+        ("beta_dirichlet(2)", "β(2)"),
+        ("lambertw(-0.1,-1)", "W(-0.1,-1)"),
+        ("polylog(2,0.5)", "Li(2,0.5)"),
+        ("Re(3+4i)", "ℜ(3+4i)"),
+        ("Im(3+4i)", "ℑ(3+4i)"),
+        ("contourint(1/z,exp(i*t),0,2*pi)", "∮(1/z,exp(i*t),0,2*pi)"),
+    ] {
+        assert_eq!(output(symbol), output(ascii), "{symbol}");
+    }
+    assert_eq!(output("ζ=7; ζ(2)"), output("14"));
+    assert_eq!(output("myfn(β)=β(2); myfn(3)"), output("myfn(q)=q(2); myfn(3)"));
+    assert_eq!(output("ζ(x)=x+1; ζ(2)"), output("myfn(x)=x+1; myfn(2)"));
+    assert!(output("help ζ").contains("zeta(s)"));
+}

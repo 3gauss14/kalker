@@ -814,6 +814,32 @@ fn analyse_fn(
     identifier: Identifier,
     arguments: Vec<Expr>,
 ) -> Result<Expr, KalkError> {
+    let name = &identifier.full_name;
+    let identifier = if let Some(canonical) = crate::text_utils::canonical_function_glyph(name) {
+        if context.symbol_table.contains_fn(name) {
+            identifier
+        } else {
+            let is_parameter = context.current_function_name.as_ref().is_some_and(|function| {
+                context.current_function_parameters.as_ref().is_some_and(|parameters| {
+                    parameters.contains(&Identifier::parameter_from_name(name, function).full_name)
+                })
+            });
+            if is_parameter || local_binding(context, name).is_some()
+                || context.symbol_table.contains_var(name) || context.symbol_table.contains_unit(name)
+            {
+                let mut arguments = arguments;
+                let factor = if arguments.len() == 1 {
+                    Expr::Group(Box::new(arguments.remove(0)))
+                } else {
+                    Expr::Vector(arguments)
+                };
+                return analyse_var(context, identifier, Some(factor), None);
+            }
+            Identifier::from_full_name(canonical)
+        }
+    } else {
+        identifier
+    };
     let bindings = crate::numerical::extensions::bindings(&identifier.full_name);
     if !bindings.is_empty() {
         let saved_in_equation = context.in_equation;

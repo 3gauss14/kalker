@@ -48,6 +48,31 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn conventional_call_spellings_preserve_results_and_scope() {
+        fn result(input: &str) -> f64 {
+            let mut context = crate::parser::Context::new();
+            #[cfg(feature = "rug")]
+            let value = crate::parser::eval(&mut context, input, 128);
+            #[cfg(not(feature = "rug"))]
+            let value = crate::parser::eval(&mut context, input);
+            value.unwrap_or_else(|error| panic!("{}: {:?}", input, error)).unwrap().to_f64()
+        }
+        for (symbol, ascii) in [
+            ("ζ(2)", "zeta(2)"),
+            ("Li(2,0.5)", "polylog(2,0.5)"),
+            ("β(2)", "beta_dirichlet(2)"),
+            ("W(1)", "lambertw(1)"),
+            ("ℜ(3+4i)", "Re(3+4i)"),
+            ("ℑ(3+4i)", "Im(3+4i)"),
+            ("ζ=7; ζ(2)", "14"),
+            ("myfn(β)=β(2); myfn(3)", "6"),
+            ("ζ(x)=x+1; ζ(2)", "3"),
+        ] {
+            assert_eq!(result(symbol), result(ascii), "{symbol}");
+        }
+    }
+
     fn is_true(x: KalkValue) -> bool {
         if let KalkValue::Boolean(boolean) = x {
             boolean

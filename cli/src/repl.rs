@@ -965,7 +965,7 @@ impl Hinter for RLHelper {
 }
 
 fn ident_character(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '_' | '\'')
+    c.is_alphanumeric() || matches!(c, '_' | '\'' | '∮')
 }
 
 fn identifier_start(text: &str) -> usize {
@@ -985,6 +985,13 @@ fn symbol_completion(text: &str) -> Option<(usize, String)> {
             return Some((index, kalk::text_utils::normal_to_subscript(suffix.chars())));
         }
     }
+    let function_glyphs = kalk::text_utils::FUNCTION_GLYPHS.iter().filter_map(|&(name, glyph)| {
+        let before = text.strip_suffix(name)?;
+        if before.chars().next_back().is_some_and(|c| ident_character(c) && !c.is_ascii_digit()) {
+            return None;
+        }
+        Some((before.len(), format!("{glyph}()"), name.len()))
+    });
     COMPLETION_FUNCS
         .iter()
         .filter_map(|(key, value)| {
@@ -1005,6 +1012,7 @@ fn symbol_completion(text: &str) -> Option<(usize, String)> {
                 None
             }
         })
+        .chain(function_glyphs)
         .max_by_key(|(_, _, bytes)| *bytes)
         .map(|(start, value, _)| (start, value))
 }
@@ -1079,6 +1087,12 @@ mod tests {
     }
     #[test]
     fn symbol_completion_keeps_words_and_plain_numbers_intact() {
+        assert_eq!(symbol_completion("zeta"), Some((0, "ζ()".into())));
+        assert_eq!(symbol_completion("2zeta"), Some((1, "ζ()".into())));
+        assert_eq!(symbol_completion("my_zeta"), None);
+        assert_eq!(symbol_completion("zetazero"), None);
+        assert_eq!(symbol_completion("contourint"), Some((0, "∮()".into())));
+        assert_eq!(active_call("∮(1/z"), Some("∮"));
         assert_eq!(symbol_completion("123"), None);
         assert_eq!(symbol_completion("x_12"), Some((1, "₁₂".into())));
         assert_eq!(symbol_completion("2sqrt"), Some((1, "√".into())));

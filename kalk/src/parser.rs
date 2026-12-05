@@ -869,6 +869,8 @@ fn parse_identifier(context: &mut Context) -> Result<Expr, KalkError> {
         context.unit_decl_base_unit = Some(identifier.full_name);
         Ok(Expr::Var(Identifier::from_full_name(DECL_UNIT)))
     } else if log_base.is_some()
+        || (explicit_call
+            && crate::text_utils::canonical_function_glyph(&identifier.full_name).is_some())
         || context
             .symbol_table
             .get_mut()

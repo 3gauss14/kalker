@@ -401,6 +401,7 @@ impl<'a> Lexer<'a> {
             "Σ" | "∑" => String::from("sum"),
             "∏" => String::from("prod"),
             "∫" | "integral" => String::from("integrate"),
+            "∮" => String::from("contourint"),
             "sin⁻¹" => String::from("asin"),
             "cos⁻¹" => String::from("acos"),
             "tan⁻¹" => String::from("atan"),

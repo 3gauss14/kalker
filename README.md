@@ -127,6 +127,26 @@ for `Re(s) >= -4` and `|Im(s)| <= 128`; negative even integers are
 handled exactly. The complex approximation does not target arbitrary precision.
 
 
+## Function symbols in the terminal
+
+Press **Tab** after an ASCII name to insert a conventional function symbol
+and parentheses, with the cursor ready for arguments:
+
+| Type then press Tab | Symbol | Example |
+| --- | --- | --- |
+| `zeta` | `ζ()` | `ζ(2)` |
+| `beta_dirichlet` | `β()` | `β(2)` |
+| `lambertw` | `W()` | `W(-0.1, -1)` |
+| `polylog` | `Li()` | `Li(2, 0.5)` |
+| `Re` / `Im` | `ℜ()` / `ℑ()` | `ℜ(3+4i)` |
+| `contourint` | `∮()` | `∮(1/z, exp(i*t), 0, 2*pi)` |
+
+These spellings use the same argument order and numerical implementation as
+the ASCII names, which remain available in scripts. `help ζ` opens the
+canonical function help. Named forms such as `ζ(...)` only select the built-in
+in call syntax and do not replace user-defined variables or functions with
+that name. If a symbol is already in use, prefer the ASCII spelling.
+
 ## Exact result display (fork)
 
 The default decimal display shows an exact form alongside the numerical

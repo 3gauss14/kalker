@@ -1,3 +1,20 @@
+/// Conventional spellings shared by the parser, help, and terminal completion.
+pub const FUNCTION_GLYPHS: &[(&str, &str)] = &[
+    ("zeta", "ζ"),
+    ("beta_dirichlet", "β"),
+    ("lambertw", "W"),
+    ("polylog", "Li"),
+    ("Re", "ℜ"),
+    ("Im", "ℑ"),
+    ("contourint", "∮"),
+];
+
+pub(crate) fn canonical_function_glyph(name: &str) -> Option<&'static str> {
+    FUNCTION_GLYPHS
+        .iter()
+        .find_map(|&(canonical, glyph)| (name == glyph).then_some(canonical))
+}
+
 pub fn is_superscript(c: &char) -> bool {
     matches!(
         c,
