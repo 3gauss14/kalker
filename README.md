@@ -147,6 +147,16 @@ canonical function help. Named forms such as `ζ(...)` only select the built-in
 in call syntax and do not replace user-defined variables or functions with
 that name. If a symbol is already in use, prefer the ASCII spelling.
 
+### Live superscripts and subscripts
+
+While typing in the interactive terminal, `10^2` looks like `10²`,
+`10^-2` like `10⁻²`, `1101_2` like `1101₂`, and `log_2(8)` like
+`log₂(8)`. This is a preview only: evaluation, saved history, and saved
+sessions receive the text you typed. The original marker becomes visible
+when you move the cursor immediately after it. Non-integer or parenthesized
+powers keep their original notation. Scripts and piped input are unchanged.
+Set `KALKER_ASCII_INPUT=1` before launching to disable the live preview.
+
 ## Exact result display (fork)
 
 The default decimal display shows an exact form alongside the numerical

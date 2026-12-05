@@ -4,6 +4,11 @@ Numbers and constants
   Scientific notation: 1e-3. Binary, octal, hex: 0b1101, 0o15, 0xff.
   A radix suffix is also valid: 1101_2 or 1101₂.
 
+Terminal input
+  Integer powers and numeric subscripts are displayed live: 10^2 → 10²,
+  1101_2 → 1101₂, log_2(8) → log₂(8). Evaluation and history keep the source.
+  Set KALKER_ASCII_INPUT=1 before launch to disable the preview.
+
 Operators
   ^ powers; ! factorial; % percent (50% is 0.5); mod signed remainder.
   10+50% is 15. Use mod if a percent/remainder expression would be ambiguous.

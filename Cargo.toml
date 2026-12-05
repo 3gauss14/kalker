@@ -3,3 +3,6 @@ members = ["kalk", "cli"]
 
 [profile.release]
 panic = "abort"
+
+[patch.crates-io]
+rustyline = { path = "vendor/rustyline" }

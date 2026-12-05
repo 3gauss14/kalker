@@ -106,6 +106,7 @@ pub(crate) fn start(parser: &mut parser::Context, startup: Startup) {
     let mut editor = Editor::<RLHelper>::new();
     editor.set_helper(Some(RLHelper {
         highlighter: LineHighlighter {},
+        pretty_input: interactive && std::env::var_os("KALKER_ASCII_INPUT").is_none(),
         validator: MatchingBracketValidator::new(),
         suggestions: Rc::clone(&suggestions),
     }));
@@ -797,6 +798,7 @@ impl Highlighter for LineHighlighter {
 
 struct RLHelper {
     highlighter: LineHighlighter,
+    pretty_input: bool,
     validator: MatchingBracketValidator,
     suggestions: Rc<RefCell<Suggestions>>,
 }
@@ -917,6 +919,14 @@ impl Completer for RLHelper {
 }
 
 impl Highlighter for RLHelper {
+    fn reformats_input(&self) -> bool {
+        self.pretty_input
+    }
+
+    fn format_input(&self, line: &str, pos: usize) -> Option<(String, usize)> {
+        display_indices(line, pos)
+    }
+
     fn highlight_hint<'h>(&self, hint: &'h str) -> Cow<'h, str> {
         Owned(Colour::Fixed(244).paint(hint).to_string())
     }
@@ -974,6 +984,78 @@ fn identifier_start(text: &str) -> usize {
         .take_while(|(_, c)| ident_character(*c))
         .last()
         .map_or(text.len(), |(index, _)| index)
+}
+
+/// Render integer exponents and numeric subscripts without changing source.
+fn display_indices(line: &str, pos: usize) -> Option<(String, usize)> {
+    lazy_static! {
+        static ref INDICES: Regex = Regex::new(r"\^[+-]?[0-9]+|_[0-9]+").unwrap();
+        static ref NON_INTEGER_TAIL: Regex = Regex::new(r"^(?:[.\^_!]|[eE][+-]?[0-9])").unwrap();
+    }
+    let command = line.split_whitespace().next().unwrap_or("");
+    if command.starts_with(':') || matches!(command, "help" | "load" | "exit" | "clear") {
+        return None;
+    }
+
+    const SUPER: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
+    let mut display = String::new();
+    let mut copied = 0;
+    let mut cursor = None;
+    for matched in INDICES.find_iter(line) {
+        let start = matched.start();
+        let end = matched.end();
+        let marker = line.as_bytes()[start];
+        let before = line[..start].chars().next_back();
+        let tail = &line[end..];
+        if before.is_none_or(|c| {
+            !(c.is_alphanumeric()
+                || matches!(c, '\'' | ')' | ']' | '⟧' | '}' | '⌋' | '⌉' | '|' | '!'))
+        }) || NON_INTEGER_TAIL.is_match(tail)
+            || tail.chars().next().is_some_and(|c| {
+                kalk::text_utils::is_subscript(&c)
+                    || kalk::text_utils::is_superscript(&c)
+                    || (marker == b'_' && (c.is_alphabetic() || c == '\''))
+            })
+            // Reveal the original marker while the cursor is just after it.
+            // Otherwise that editing position would have no visible column.
+            || pos == start + 1
+        {
+            continue;
+        }
+
+        if (copied..=start).contains(&pos) {
+            cursor = Some(display.len() + pos - copied);
+        }
+        display.push_str(&line[copied..start]);
+        let shown_start = display.len();
+        let digits = &line[start + 1..end];
+        if marker == b'_' {
+            display.push_str(&kalk::text_utils::normal_to_subscript(digits.chars()));
+        } else {
+            display.extend(digits.bytes().map(|b| match b {
+                b'-' => '⁻',
+                b'+' => '⁺',
+                _ => SUPER[(b - b'0') as usize],
+            }));
+        }
+        if pos > start && pos < end {
+            cursor = Some(
+                display[shown_start..]
+                    .char_indices()
+                    .nth(pos - start - 1)
+                    .map_or(display.len(), |(offset, _)| shown_start + offset),
+            );
+        }
+        copied = end;
+    }
+    if copied == 0 {
+        return None;
+    }
+    if pos >= copied {
+        cursor = Some(display.len() + pos - copied);
+    }
+    display.push_str(&line[copied..]);
+    Some((display, cursor?))
 }
 
 fn symbol_completion(text: &str) -> Option<(usize, String)> {
@@ -1069,6 +1151,55 @@ impl Validator for RLHelper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn index_preview_maps_cursor_without_rewriting_source() {
+        let raw = "ζ + 10^-12 + 101_2 + log_2(8)";
+        let rendered = "ζ + 10⁻¹² + 101₂ + log₂(8)";
+        assert_eq!(
+            display_indices(raw, raw.len()),
+            Some((rendered.into(), rendered.len()))
+        );
+        for (prefix, visible) in [
+            ("ζ", "ζ"),
+            ("ζ + 10", "ζ + 10"),
+            ("ζ + 10^-1", "ζ + 10⁻¹"),
+            ("ζ + 10^-12", "ζ + 10⁻¹²"),
+            ("ζ + 10^-12 + 101", "ζ + 10⁻¹² + 101"),
+        ] {
+            assert_eq!(
+                display_indices(raw, prefix.len()),
+                Some((rendered.into(), visible.len()))
+            );
+        }
+        assert_eq!(
+            display_indices(raw, "ζ + 10^".len()),
+            Some(("ζ + 10^-12 + 101₂ + log₂(8)".into(), "ζ + 10^".len()))
+        );
+    }
+
+    #[test]
+    fn index_preview_leaves_non_integer_powers_and_commands_alone() {
+        for raw in [
+            "10^",
+            "10^-",
+            "10^(2+3)",
+            "10^2.5",
+            "10^2e-3",
+            "10^2!",
+            "log_",
+            "_2",
+            "10_2.5",
+            ":run notes_2.kalk",
+            "help log_2",
+            "load foo^2",
+        ] {
+            assert_eq!(display_indices(raw, raw.len()), None, "{}", raw);
+        }
+        let raw = "10^2_16";
+        let shown = "10^2₁₆";
+        assert_eq!(display_indices(raw, raw.len()), Some((shown.into(), shown.len())));
+    }
+
     #[test]
     fn hints_follow_nested_calls_and_do_not_offer_insertions() {
         assert_eq!(active_call("foo(sqrt(2"), Some("sqrt"));
